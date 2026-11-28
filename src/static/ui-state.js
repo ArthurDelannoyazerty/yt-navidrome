@@ -109,7 +109,13 @@
       const stored = origin.provider && origin.media_key ? origin : sourceIdentity(origin.url);
       return stored && stored.provider === identity.provider && stored.media_key === identity.media_key;
     });
-    const haystack = [text, ...origins.map(o => [o.title, o.channel, o.url, o.media_key].filter(Boolean).join(" "))];
+    const provider = /^[A-Za-z0-9_-]{11}$/.test(value) ? "youtube"
+      : /^[A-Za-z0-9]{22}$/.test(value) ? "spotify" : null;
+    if (provider && origins.some(origin => {
+      const stored = origin.provider && origin.media_key ? origin : sourceIdentity(origin.url);
+      return stored && stored.provider === provider && stored.media_key === value;
+    })) return true;
+    const haystack = [text, ...origins.map(o => [o.title, o.channel].filter(Boolean).join(" "))];
     return haystack.join("\n").toLocaleLowerCase().includes(value.toLocaleLowerCase());
   }
   const api = {StateMachine, AsyncState, selectionMachine, RequestGate, resultsLabel, sourceIdentity, matchesLocalSearch};

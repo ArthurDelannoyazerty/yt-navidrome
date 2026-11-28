@@ -37,6 +37,7 @@ def linked(db, track, environment):
     "https://open.spotify.com/intl-fr/track/AbC1234567890123456789?si=shared",
     "spotify:track:AbC1234567890123456789",
     "AbC_def-G12",
+    "AbC1234567890123456789",
 ])
 def test_url_search_shared_by_local_music_and_pickers(db, linked, query):
     track_id = linked["id"]
@@ -58,6 +59,8 @@ def test_url_search_shared_by_local_music_and_pickers(db, linked, query):
     "https://youtu.be/abc_def-G12",  # Video IDs are case-sensitive.
     "https://youtu.be/AbCXdef-G12",  # Underscore must not be a wildcard.
     "https://youtu.be/unknown1234",
+    "abc_def-G12",                 # Raw IDs are also case-sensitive.
+    "def-G12",                     # Ordinary text does not match URL fragments.
     "%",                           # Preserve literal title search.
 ])
 def test_url_search_does_not_return_unrelated_tracks(db, linked, query):

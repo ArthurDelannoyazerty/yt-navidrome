@@ -509,6 +509,10 @@ test('local URL filters normalize aliases and keep provider IDs case-sensitive',
     'song title'
   ]) assert.ok(matchesLocalSearch(query,'Artist - Song title',origins),query);
   assert.equal(matchesLocalSearch('https://youtu.be/abc_def-G12','Artist - Song title',origins),false);
+  assert.ok(matchesLocalSearch('AbC_def-G12','Artist - Song title',origins));
+  assert.ok(matchesLocalSearch('AbC1234567890123456789','Artist - Song title',origins));
+  assert.equal(matchesLocalSearch('abc_def-G12','Artist - Song title',origins),false);
+  assert.equal(matchesLocalSearch('def-G12','Artist - Song title',origins),false);
   assert.equal(sourceIdentity('https://youtube.com.evil.example/watch?v=AbC_def-G12'),null);
   assert.equal(matchesLocalSearch('https://youtu.be/AbC_def-G12?si=share','',[
     {url:'https://www.youtube.com/watch?v=AbC_def-G12'}

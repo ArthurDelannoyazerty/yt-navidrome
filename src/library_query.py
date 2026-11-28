@@ -1,5 +1,7 @@
 """Shared, literal search/filter clauses for local music."""
 
+import re
+
 MAX_LOCAL_QUERY = 2048
 
 
@@ -37,14 +39,25 @@ def track_search_clause(query: str):
         return ("""EXISTS (SELECT 1 FROM track_origins so
                     WHERE so.track_id=t.id AND so.user_id=t.user_id
                     AND so.provider=? AND so.media_key=? COLLATE BINARY)""", list(identity))
-    escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    search = query.strip()
+    escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     pattern = f"%{escaped}%"
+    # Ordinary text must not match arbitrary fragments of video IDs or URLs
+    # (e.g. a song named 00000). Only a complete raw provider ID can extend
+    # title/channel matching to the source identity.
+    origin_clause = "so.title LIKE ? ESCAPE '\\' OR COALESCE(so.channel,'') LIKE ? ESCAPE '\\'"
+    params = [pattern] * 4
+    provider = ("youtube" if re.fullmatch(r"[A-Za-z0-9_-]{11}", search)
+                else "spotify" if re.fullmatch(r"[A-Za-z0-9]{22}", search)
+                else None)
+    if provider:
+        origin_clause += " OR (so.provider=? AND so.media_key=? COLLATE BINARY)"
+        params.extend((provider, search))
     return (
         "(t.title LIKE ? ESCAPE '\\' OR COALESCE(t.matched_title,'') LIKE ? ESCAPE '\\' "
         "OR EXISTS(SELECT 1 FROM track_origins so WHERE so.track_id=t.id AND so.user_id=t.user_id AND "
-        "(so.title LIKE ? ESCAPE '\\' OR COALESCE(so.channel,'') LIKE ? ESCAPE '\\' "
-        "OR so.url LIKE ? ESCAPE '\\' OR so.media_key LIKE ? ESCAPE '\\')))",
-        [pattern] * 6,
+        "(" + origin_clause + ")))",
+        params,
     )
 
 
