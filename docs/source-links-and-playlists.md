@@ -50,3 +50,13 @@ existing discovery-date policy takes the earliest known playlist-added
 date, falling back to first-seen. The worker refreshes the destination's
 discovery/source tags and local playlist exports, then removes the empty
 placeholder. Online playlists are never edited.
+
+
+## Search by source URL
+
+Paste a YouTube video URL or Spotify track URL directly in the existing local
+music search fields. Share parameters, timestamps and playlist context do not
+affect the match. All associated origins are searchable, including disabled
+videos and URLs retained after merging a recording. Results stay scoped to
+the selected library and its current filters. Catalogue/Graph URL searches
+use the linked local recording and cached MusicBrainz relationships.

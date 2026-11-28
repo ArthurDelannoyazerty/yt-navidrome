@@ -62,3 +62,42 @@ def test_url_search_shared_by_local_music_and_pickers(db, linked, query):
 ])
 def test_url_search_does_not_return_unrelated_tracks(db, linked, query):
     assert db.dashboard_tracks("admin", 1, 50, query=query)["tracks"] == []
+
+
+def test_album_and_catalogue_url_lookup_is_local_and_respects_scope(db, environment, monkeypatch):
+    from album_clusters import AlbumClusters
+    from album_workspace import AlbumWorkspace
+    from test_catalogue_album import (
+        ARTIST, RECORDING_1, RECORDING_2, RELEASE_A, add_audio_track, setup_catalogue,
+    )
+
+    catalogue, albums = setup_catalogue(db)
+    first, _, _ = add_audio_track(db, environment, RECORDING_1)
+    second, _, _ = add_audio_track(db, environment, RECORDING_2, user="guest")
+    for user, identity in (("admin", first), ("guest", second)):
+        add_origin(db, db.owned("tracks", identity, user), "youtube", "AbC_def-G12",
+                   "https://www.youtube.com/watch?v=AbC_def-G12")
+    def no_remote(*args, **kwargs):
+        pytest.fail("A local source URL lookup must not query MusicBrainz")
+    monkeypatch.setattr(catalogue, "request", no_remote)
+    url = "https://youtu.be/AbC_def-G12?si=share"
+    items = catalogue.search("recording", url, user_id="admin", remote=True)["items"]
+    assert {row["id"] for row in items} == {RECORDING_1}
+    items = catalogue.search("recording", url, user_id="guest")["items"]
+    assert {row["id"] for row in items} == {RECORDING_2}
+    assert RELEASE_A in {row["id"] for row in catalogue.search("release", url, user_id="admin")["items"]}
+    assert ARTIST in {row["id"] for row in catalogue.search("artist", url, user_id="admin")["items"]}
+    graph = catalogue.graph("admin", kinds=["recording"], query=url)
+    assert {row["id"] for row in graph["nodes"]} == {"recording:" + RECORDING_1}
+    workspace = AlbumWorkspace(albums)
+    workspace.init()
+    assert [row["id"] for row in workspace.tracks("admin", include_assigned=True, query=url)["items"]] == [first]
+    clusters = AlbumClusters(albums)
+    clusters.init()
+    result = clusters.list("admin", include_assigned=True, query=url)
+    assert result["clusters"]
+    assert {row["id"] for row in result["detail"]["tracks"]} == {first}
+    missing = "https://youtu.be/abc_def-G12"
+    assert catalogue.search("recording", missing, user_id="admin")["items"] == []
+    assert catalogue.graph("admin", kinds=["recording"], query=missing)["nodes"] == []
+    assert clusters.list("admin", include_assigned=True, query=missing)["clusters"] == []

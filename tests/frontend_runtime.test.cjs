@@ -491,3 +491,26 @@ test('local merge search ignores late results after switching libraries', async 
   assert.equal(b.get('localMergeStatus').textContent,'New library');
   assert.equal(b.get('localMergeResults').children.length,0);
 });
+
+
+test('local URL filters normalize aliases and keep provider IDs case-sensitive', () => {
+  const {sourceIdentity, matchesLocalSearch}=require('../src/static/ui-state.js');
+  const origins=[
+    {provider:'youtube',media_key:'AbC_def-G12',url:'https://www.youtube.com/watch?v=AbC_def-G12',download_enabled:0},
+    {provider:'spotify',media_key:'AbC1234567890123456789',url:'https://open.spotify.com/track/AbC1234567890123456789'}
+  ];
+  for (const query of [
+    'https://www.youtube.com/watch?list=PLcontext&v=AbC_def-G12',
+    'https://youtu.be/AbC_def-G12?si=shared',
+    'music.youtube.com/watch?v=AbC_def-G12&t=15',
+    'https://youtube.com/shorts/AbC_def-G12',
+    'https://open.spotify.com/intl-fr/track/AbC1234567890123456789?si=share',
+    'spotify:track:AbC1234567890123456789',
+    'song title'
+  ]) assert.ok(matchesLocalSearch(query,'Artist - Song title',origins),query);
+  assert.equal(matchesLocalSearch('https://youtu.be/abc_def-G12','Artist - Song title',origins),false);
+  assert.equal(sourceIdentity('https://youtube.com.evil.example/watch?v=AbC_def-G12'),null);
+  assert.equal(matchesLocalSearch('https://youtu.be/AbC_def-G12?si=share','',[
+    {url:'https://www.youtube.com/watch?v=AbC_def-G12'}
+  ]),true);
+});

@@ -89,3 +89,12 @@ test("history writer deduplicates current locations and distinguishes push/repla
     if(oldHistory===undefined)delete globalThis.history;else globalThis.history=oldHistory;
   }
 });
+
+
+test("pasted source URLs with long share parameters round trip through local filters",()=>{
+  const q="https://www.youtube.com/watch?si="+"x".repeat(250)+"&v=AbC_def-G12";
+  for(const tab of ["music","approval","album","catalogue","graph"]){
+    const built=new URL(Router.build({user,tab,q}),"https://example.test");
+    assert.equal(Router.parse(built.pathname,built.search).q,q);
+  }
+});
