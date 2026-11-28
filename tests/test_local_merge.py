@@ -56,6 +56,10 @@ def test_manual_merge_reuses_audio_and_preserves_discovery(db, pair, monkeypatch
         found = client.get(url + "/candidates", params={"user_id": "admin", "q": "Artist - Song"})
         assert found.status_code == 200
         assert [row["id"] for row in found.json()["tracks"]] == [target["id"]]
+        found_by_url = client.get(url + "/candidates", params={
+            "user_id": "admin", "q": "https://youtu.be/" + good_origin["media_key"] + "?si=share",
+        })
+        assert [row["id"] for row in found_by_url.json()["tracks"]] == [target["id"]]
         response = client.post(url, json={"user_id": "admin", "target_id": target["id"]})
         assert response.status_code == 200, response.text
         with pytest.raises(ValueError):
@@ -73,6 +77,11 @@ def test_manual_merge_reuses_audio_and_preserves_discovery(db, pair, monkeypatch
     origins = {o["id"]: o for o in db.origins_for_track(target["id"])}
     assert set(origins) == {old_origin["id"], good_origin["id"]}
     assert origins[old_origin["id"]]["download_enabled"] == 0
+    assert origins[old_origin["id"]]["playlist_discovered_at"] == old_origin["playlist_discovered_at"]
+    assert origins[good_origin["id"]]["playlist_discovered_at"] == good_origin["playlist_discovered_at"]
+    for origin in (old_origin, good_origin):
+        found = db.dashboard_tracks("admin", 1, 50, query="https://youtu.be/" + origin["media_key"])
+        assert [row["id"] for row in found["tracks"]] == [target["id"]]
     assert audio.read_bytes() == b"original-audio"
     exported = db.owned("sources", playlist["id"], "admin")["playlist_path"]
     assert "#EXTINF" in Path(exported).read_text()

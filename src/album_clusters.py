@@ -17,6 +17,7 @@ from collections import defaultdict, OrderedDict
 from common import utcnow
 from localized_names import preferred_english_name
 from album_workspace import SCHEMA as REVIEW_SCHEMA
+from library_query import MAX_LOCAL_QUERY, source_identity, track_where
 
 LOCK_SCHEMA = """
 CREATE TABLE IF NOT EXISTS album_track_locks (
@@ -368,8 +369,14 @@ class AlbumClusters:
         summaries.sort(key=lambda row: (
             -row["pending"], -row["track_count"], row["title"].casefold(), row["id"],
         ))
-        query = str(query or "").strip().casefold()[:100]
+        query = str(query or "").strip()[:MAX_LOCAL_QUERY]
         if query:
+            identity = source_identity(query)
+            where, args = track_where(user_id, "ALL", query)
+            matching_tracks = {row["id"] for row in self.store.rows(
+                f"SELECT t.id FROM tracks t WHERE {where}", args,
+            )}
+            query = query.casefold()
             visible = []
             for summary in summaries:
                 members, editions, _ = details[summary["id"]]
@@ -378,7 +385,8 @@ class AlbumClusters:
                 for track in members:
                     haystack.extend([track["display_title"], track["original_title"],
                                      track["english_title"], track["mbid"]])
-                if any(query in str(value).casefold() for value in haystack):
+                if (any(track["id"] in matching_tracks for track in members)
+                        or (not identity and any(query in str(value).casefold() for value in haystack))):
                     visible.append(summary)
             summaries = visible
         if not any(row["id"] == focus_id for row in summaries):

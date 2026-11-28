@@ -13,6 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from common import LIBRARY, sha256_file, utcnow
+from library_query import MAX_LOCAL_QUERY, source_identity, track_search_clause
 
 PLAN_MARKER = "album-assignment-plan-v1"
 MAX_PLAN_TRACKS = 500
@@ -63,12 +64,16 @@ class AlbumWorkspace:
             else:
                 where.append(membership)
             args.append(source_id)
-        query = str(query).strip()[:100]
+        query = str(query).strip()[:MAX_LOCAL_QUERY]
         if query:
-            escaped = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("""(COALESCE(t.matched_title,t.title) LIKE ? ESCAPE '\\' COLLATE NOCASE
-                        OR t.mbid LIKE ? ESCAPE '\\')""")
-            args.extend((escaped,escaped))
+            clause, values = track_search_clause(query)
+            if source_identity(query):
+                where.append(clause)
+                args.extend(values)
+            else:
+                escaped = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                where.append("(" + clause + " OR t.mbid LIKE ? ESCAPE '\\')")
+                args.extend((*values, escaped))
         condition = " AND ".join(where)
         with self.store.db() as con:
             total = con.execute("SELECT COUNT(*) FROM tracks t WHERE " + condition, args).fetchone()[0]

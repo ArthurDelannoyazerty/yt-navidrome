@@ -75,7 +75,50 @@
     const last = Math.min(page * limit, total);
     return `Showing ${first.toLocaleString()}\u2013${last.toLocaleString()} of ${total.toLocaleString()} matching tracks. Library total: ${libraryTotal.toLocaleString()}.`;
   }
-  const api = {StateMachine, AsyncState, selectionMachine, RequestGate, resultsLabel};
+  // Local in-memory filters (ignored music and the approval picker) use
+  // the same provider identity rules as the server-side library search.
+  function sourceIdentity(value) {
+    let query = String(value || "").trim();
+    const spotifyUri = /^spotify:track:([A-Za-z0-9]{22})$/.exec(query);
+    if (spotifyUri) return {provider: "spotify", media_key: spotifyUri[1]};
+    if (/^(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|open\.spotify\.com)\//i.test(query)) query = "https://" + query;
+    if (!/^https?:\/\//i.test(query)) return null;
+    try {
+      const url = new URL(query);
+      if (url.username || url.password) return null;
+      const host = url.hostname;
+      if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"].includes(host)
+          && ["", "80", "443"].includes(url.port)) {
+        let key = url.searchParams.get("v");
+        if (host === "youtu.be") key = url.pathname.replace(/^\/+|\/+$/g, "");
+        else if (/^\/(shorts|embed|live)\//.test(url.pathname)) key = url.pathname.split("/")[2];
+        if (/^[A-Za-z0-9_-]{11}$/.test(key || "")) return {provider: "youtube", media_key: key};
+      }
+      if (host === "open.spotify.com" && url.protocol === "https:" && !url.port) {
+        const match = /^\/(?:intl-[A-Za-z-]+\/)?track\/([A-Za-z0-9]{22})\/?$/.exec(url.pathname);
+        if (match) return {provider: "spotify", media_key: match[1]};
+      }
+    } catch (_) { /* Not a recognized source URL; keep normal text search. */ }
+    return null;
+  }
+  function matchesLocalSearch(query, text, origins = []) {
+    const value = String(query || "").trim();
+    if (!value) return true;
+    const identity = sourceIdentity(value);
+    if (identity) return origins.some(origin => {
+      const stored = origin.provider && origin.media_key ? origin : sourceIdentity(origin.url);
+      return stored && stored.provider === identity.provider && stored.media_key === identity.media_key;
+    });
+    const provider = /^[A-Za-z0-9_-]{11}$/.test(value) ? "youtube"
+      : /^[A-Za-z0-9]{22}$/.test(value) ? "spotify" : null;
+    if (provider && origins.some(origin => {
+      const stored = origin.provider && origin.media_key ? origin : sourceIdentity(origin.url);
+      return stored && stored.provider === provider && stored.media_key === value;
+    })) return true;
+    const haystack = [text, ...origins.map(o => [o.title, o.channel].filter(Boolean).join(" "))];
+    return haystack.join("\n").toLocaleLowerCase().includes(value.toLocaleLowerCase());
+  }
+  const api = {StateMachine, AsyncState, selectionMachine, RequestGate, resultsLabel, sourceIdentity, matchesLocalSearch};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.IngestorUI = api;
 })(globalThis);

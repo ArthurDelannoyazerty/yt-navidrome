@@ -19,6 +19,7 @@ from pathlib import Path
 import requests
 
 from common import utcnow
+from library_query import MAX_LOCAL_QUERY, source_identity, track_where
 from localized_names import artist_credit, preferred_english_name
 from http_policy import ApiDeferred, HttpPolicy
 from musicbrainz_search import API_ROOT, USER_AGENT, terms, valid_id
@@ -221,7 +222,7 @@ class Catalogue:
             finally:
                 response.close()
 
-    def locally_available_ids(self, user_id, kind):
+    def locally_available_ids(self, user_id, kind, *, source_query=""):
         """Cached MusicBrainz IDs linked to approved audio in this user's library.
 
         IDs are not inferred from artist names: unrelated public artists may
@@ -230,10 +231,11 @@ class Catalogue:
         if kind not in ENTITY_KINDS:
             raise ValueError("Unknown catalogue entity type")
         self.store.require_user(user_id)
+        where, args = track_where(user_id, "AVAILABLE", source_query)
         owned = {_id(row["mbid"]) for row in self.store.rows(
-            """SELECT DISTINCT mbid FROM tracks WHERE user_id=? AND mbid IS NOT NULL
-               AND current_asset_id IS NOT NULL AND health='AVAILABLE'
-               AND temporary_candidate_sha256 IS NULL""", (user_id,))
+            f"""SELECT DISTINCT t.mbid FROM tracks t WHERE {where} AND t.mbid IS NOT NULL
+               AND t.current_asset_id IS NOT NULL
+               AND t.temporary_candidate_sha256 IS NULL""", args)
                  if _id(row["mbid"])}
         if kind == "recording" or not owned:
             return owned if kind == "recording" else set()
@@ -278,7 +280,26 @@ class Catalogue:
     def search(self, kind, query, *, remote=False, limit=40, user_id=None, local_only=False):
         if kind not in ENTITY_KINDS:
             raise ValueError("Unknown catalogue entity type")
-        query = str(query).strip()[:180]
+        query = str(query).strip()[:MAX_LOCAL_QUERY]
+        if source_identity(query):
+            # Source URLs are local references, not MusicBrainz text queries.
+            # Restrict to the linked recording and its cached relationships.
+            ids = sorted(self.locally_available_ids(user_id, kind, source_query=query))
+            results = []
+            with self.db() as con:
+                for start in range(0, len(ids), 400):
+                    batch = ids[start:start + 400]
+                    marks = ",".join("?" for _ in batch)
+                    for row in con.execute(
+                        f"""SELECT kind,id,name,data,checked_at FROM entities
+                            WHERE kind=? AND id IN ({marks})""", (kind, *batch),
+                    ):
+                        results.append({"kind": row["kind"], "id": row["id"], "name": row["name"],
+                                        "data": json.loads(row["data"]), "checked_at": row["checked_at"],
+                                        "cached": True})
+            results.sort(key=lambda row: (row["name"].casefold(), row["id"]))
+            return {"items": results[:limit], "remote": False, "local_only": True}
+        query = query[:180]
         owned_ids = (self.locally_available_ids(user_id, kind) if local_only else None)
         if len(query) < 2:
             return {"items": [], "remote": bool(remote), "local_only": bool(local_only)}
@@ -698,7 +719,15 @@ class Catalogue:
         limit = max(1, min(int(limit), MAX_GRAPH_NODES))
         owned = {row["mbid"]: row for row in self.store.rows(
             "SELECT id,mbid,matched_title FROM tracks WHERE user_id=? AND mbid IS NOT NULL", (user_id,))}
-        query = query.casefold().strip()[:100]
+        query = query.strip()[:MAX_LOCAL_QUERY]
+        url_search = source_identity(query)
+        matching_recordings = set()
+        if url_search:
+            where, args = track_where(user_id, "ALL", query)
+            matching_recordings = {row["mbid"] for row in self.store.rows(
+                f"SELECT t.mbid FROM tracks t WHERE {where} AND t.mbid IS NOT NULL", args,
+            )}
+        query = query.casefold()[:100]
         with self.db() as con:
             rows = con.execute("SELECT kind,id,name FROM entities ORDER BY kind,name LIMIT 10000").fetchall()
             names = {(r["kind"], r["id"]): r["name"] for r in rows}
@@ -719,6 +748,8 @@ class Catalogue:
             focus = _id(focus_id) if focus_id else None
             if focus:
                 seed = [key for key in names if key[1] == focus]
+            elif url_search:
+                seed = [("recording", rid) for rid in sorted(matching_recordings)]
             elif query:
                 seed = [key for key, name in names.items() if query in name.casefold()]
                 seed += [("recording", rid) for rid, row in owned.items()

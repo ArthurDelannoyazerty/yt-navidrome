@@ -97,7 +97,7 @@ def install_spotify_routes(app, store):
         return queue_exact(store, data.user_id, data.revision)
 
     @app.get("/api/spotify/candidates")
-    def candidates(user_id: str, q: str = Query("", max_length=200), page: int = Query(1, ge=1)):
+    def candidates(user_id: str, q: str = Query("", max_length=2048), page: int = Query(1, ge=1)):
         data = store.dashboard_tracks(user_id, page, 50, "AVAILABLE", q)
         return {"items": [{"id": t["id"], "title": t["matched_title"], "mbid": t["mbid"]}
                           for t in data["tracks"] if t["mbid"] and t["operation_state"] == "IDLE"],

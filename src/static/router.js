@@ -39,18 +39,18 @@
       if (rest.length === 1 && rest[0] === "ignored") result.ignored = true;
       else if (rest.length === 1) result.trackId = rest[0];
       else if (rest.length) return null;
-      if (query.has("q")) result.q = stringParam(query, "q", 200);
+      if (query.has("q")) result.q = stringParam(query, "q", 2048);
       if (query.has("status")) result.status = stringParam(query, "status", 40);
       if (query.has("page")) result.page = integer(query.get("page"), 1, 100000);
     } else if (tab === "approval") {
       if (rest.length > 1) return null;
       if (rest.length) result.trackId = rest[0];
       if (query.has("status")) result.status = stringParam(query, "status", 40);
-      if (query.has("q")) result.q = stringParam(query, "q", 200);
+      if (query.has("q")) result.q = stringParam(query, "q", 2048);
     } else if (tab === "catalogue") {
       if (rest.length && (rest.length !== 2 || !kinds.has(rest[0]))) return null;
       if (rest.length) [result.kind, result.entityId] = rest;
-      if (query.has("q")) result.q = stringParam(query, "q", 200);
+      if (query.has("q")) result.q = stringParam(query, "q", 2048);
       if (query.has("kind")) result.searchKind = kinds.has(query.get("kind")) ? query.get("kind") : "recording";
       if (query.get("local") === "1") result.localOnly = true;
     } else if (tab === "album") {
@@ -58,7 +58,7 @@
         return null;
       if (rest.length) result.familyId = rest[0];
       if (rest.length === 3) result.editionId = rest[2];
-      if (query.has("q")) result.q = stringParam(query, "q", 100);
+      if (query.has("q")) result.q = stringParam(query, "q", 2048);
       if (query.get("include_assigned") === "1") result.includeAssigned = true;
     } else if (tab === "sources") {
       if (rest.length > 1) return null;
@@ -68,7 +68,7 @@
       if (rest.length) [result.kind, result.entityId] = rest;
       if (query.get("view") === "catalogue") result.view = "catalogue";
       if (query.has("focus")) result.focus = stringParam(query, "focus", 200);
-      if (query.has("q")) result.q = stringParam(query, "q", 200);
+      if (query.has("q")) result.q = stringParam(query, "q", 2048);
       if (query.has("kinds")) result.kinds = stringParam(query, "kinds", 200);
       if (query.has("limit")) result.limit = integer(query.get("limit"), 180, 10000);
     } else if (tab === "help") {
@@ -88,23 +88,23 @@
     };
     if (route.tab === "music") {
       suffix = route.ignored ? "/ignored" : id(route.trackId);
-      add("q", route.q, 200);
+      add("q", route.q, 2048);
       if (!route.ignored) add("status", route.status && route.status !== "ALL" ? route.status : "", 40);
       if (route.page > 1) query.set("page", String(integer(route.page, 1, 100000)));
     } else if (route.tab === "approval") {
       suffix = id(route.trackId);
-      add("q", route.q, 200);
+      add("q", route.q, 2048);
       add("status", route.status && route.status !== "NEEDS_APPROVAL" ? route.status : "", 40);
     } else if (route.tab === "catalogue") {
       if (kinds.has(route.kind) && validSegment(route.entityId))
         suffix = "/" + safe(route.kind) + id(route.entityId);
-      add("q", route.q, 200);
+      add("q", route.q, 2048);
       if (kinds.has(route.searchKind) && route.searchKind !== "recording") query.set("kind", route.searchKind);
       if (route.localOnly) query.set("local", "1");
     } else if (route.tab === "album") {
       suffix = id(route.familyId);
       if (suffix && validSegment(route.editionId)) suffix += "/editions" + id(route.editionId);
-      add("q", route.q, 100);
+      add("q", route.q, 2048);
       if (route.includeAssigned) query.set("include_assigned", "1");
     } else if (route.tab === "sources") suffix = id(route.sourceId);
     else if (route.tab === "help") suffix = id(route.topic);
@@ -112,7 +112,7 @@
       if (kinds.has(route.kind) && validSegment(route.entityId))
         suffix = "/" + safe(route.kind) + id(route.entityId);
       if (route.view === "catalogue") query.set("view", "catalogue");
-      add("focus", route.focus, 200); add("q", route.q, 200);
+      add("focus", route.focus, 200); add("q", route.q, 2048);
       add("kinds", route.kinds, 200);
       if (route.limit && route.limit !== 180)
         query.set("limit", String(integer(route.limit, 180, 10000)));

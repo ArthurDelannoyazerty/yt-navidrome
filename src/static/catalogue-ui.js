@@ -303,7 +303,9 @@ window.CatalogueUI = (() => {
   async function search(online = false, updateUrl = true) {
     const user = state.user, serial = ++ui.serial;
     const q = byId("catalogueQuery").value.trim(), kind = byId("catalogueKind").value;
-    const local_only = byId("catalogueLocalOnly").checked;
+    const urlSearch = Boolean(IngestorUI.sourceIdentity(q));
+    if (urlSearch) online = false;
+    const local_only = byId("catalogueLocalOnly").checked || urlSearch;
     if (q.length < 2) { message("Enter at least two characters.", true); return; }
     message(online ? "Searching MusicBrainz with shared API rate limiting..." : "Searching cached catalogue...");
     const params = new URLSearchParams({user_id: user, kind, q, online: String(online), local_only: String(local_only)});

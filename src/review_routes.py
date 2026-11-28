@@ -65,7 +65,7 @@ def review_queue(store, user, status="NEEDS_APPROVAL", query="", sort="updated")
         ]
         by_track = {}
         for row in con.execute(
-            "SELECT o.id,o.track_id,o.title,o.channel FROM track_origins o "
+            "SELECT o.id,o.track_id,o.title,o.channel,o.provider,o.media_key,o.url FROM track_origins o "
             "JOIN tracks t ON t.id=o.track_id WHERE t.user_id=? ORDER BY o.id", (user,),
         ):
             by_track.setdefault(row["track_id"], []).append(dict(row))
@@ -78,6 +78,11 @@ def review_queue(store, user, status="NEEDS_APPROVAL", query="", sort="updated")
             origin = next((o for o in origins if o["id"] == origin_id), origins[0] if origins else {})
             track["source_title"] = origin.get("title") or track["title"]
             track["channel"] = origin.get("channel") or ""
+            # The picker searches every origin, not just the audio under review.
+            track["origins"] = [
+                {key: o[key] for key in ("provider", "media_key", "url")}
+                for o in origins
+            ]
     return {
         "ids": [track["id"] for track in tracks], "tracks": tracks,
         "total": total, "matching_total": matching, "excluded": matching - total,
@@ -123,7 +128,7 @@ def install_review_routes(app, store):
     @app.get("/api/review/queue")
     def get_review_queue(
         response: Response, user_id: str, status: str = "NEEDS_APPROVAL",
-        q: str = Query("", max_length=200), sort: str = "updated",
+        q: str = Query("", max_length=2048), sort: str = "updated",
     ):
         response.headers["Cache-Control"] = "no-store"
         return review_queue(store, user_id, status, q, sort)

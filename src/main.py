@@ -414,7 +414,7 @@ def create_app(store=None, start_workers=True):
         page: int = Query(1, ge=1),
         limit: int = Query(50, ge=1, le=100),
         status: str = "ALL",
-        q: str = Query("", max_length=200),
+        q: str = Query("", max_length=2048),
     ):
         return store.dashboard_tracks(user_id, page, limit, status, q)
 
@@ -445,7 +445,7 @@ def create_app(store=None, start_workers=True):
         return store.enable_origin(track_id, origin_id, data.user_id)
 
     @app.get("/api/tracks/{track_id}/merge-local/candidates")
-    def local_merge_candidates(track_id: str, user_id: str, q: str = Query("", max_length=200),
+    def local_merge_candidates(track_id: str, user_id: str, q: str = Query("", max_length=2048),
                                page: int = Query(1, ge=1)):
         return store.local_merge_candidates(track_id, user_id, q, page)
 
