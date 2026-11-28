@@ -124,7 +124,7 @@ window.GraphUI = (() => {
   function restoreControls(value) {
     if (!value || typeof value !== "object") return;
     if (["downloaded","catalogue"].includes(value.view)) get("graphView").value = value.view;
-    if (typeof value.query === "string") get("graphQuery").value = value.query.slice(0,100);
+    if (typeof value.query === "string") get("graphQuery").value = value.query.slice(0,2048);
     if (typeof value.focus === "string") get("graphFocus").value = value.focus.slice(0,100);
     if (["free","layers"].includes(value.layout)) get("graphLayout").value = value.layout;
     if (Array.isArray(value.kinds)) {

@@ -89,7 +89,7 @@
         </select>
       </label>
       <label class="control-field search-field">Search music
-        <input id="search" type="search" placeholder="Search by artist, song or source title" autocomplete="off">
+        <input id="search" type="search" maxlength="2048" placeholder="Artist, song or URL" autocomplete="off">
       </label>
       <nav class="pagination" aria-label="Track pages, top">
         <button id="prev" class="secondary">Previous</button>
@@ -148,7 +148,7 @@
           <option value="UNAVAILABLE">No audio yet</option>
           </optgroup>
         </select></label>
-      <label>Search music<input id="approvalSearch" type="search" maxlength="200" placeholder="Title or channel" autocomplete="off"></label>
+      <label>Search music<input id="approvalSearch" type="search" maxlength="2048" placeholder="Title, channel or URL" autocomplete="off"></label>
       <nav class="pagination" aria-label="Approval navigation">
         <button id="approvalPrevious" type="button" class="secondary" disabled>Previous</button>
         <span id="approvalPosition" aria-live="polite">0 / 0</span>
@@ -158,8 +158,8 @@
       <details id="approvalPicker" class="approval-picker">
         <summary>Choose music</summary>
         <div class="approval-picker-body">
-          <label class="sr-only" for="approvalPickerSearch">Find a title or channel in this list</label>
-          <input id="approvalPickerSearch" type="search" placeholder="Title or channel" autocomplete="off">
+          <label class="sr-only" for="approvalPickerSearch">Find a title, channel or URL in this list</label>
+          <input id="approvalPickerSearch" type="search" maxlength="2048" placeholder="Title, channel or URL" autocomplete="off">
           <div id="approvalPickerList" class="approval-picker-list"></div>
           <nav class="pagination" aria-label="Choose music pages"><button id="approvalPickerPrevious" type="button" class="secondary" disabled>Previous</button><span id="approvalPickerPage"></span><button id="approvalPickerNext" type="button" class="secondary" disabled>Next</button></nav>
         </div>
@@ -229,7 +229,7 @@
             <option value="artist">Artists</option><option value="release-group">Album families</option>
             <option value="release">Release editions</option><option value="recording">Recordings</option>
             <option value="work">Compositions</option></select></label>
-          <label class="control-field">Name<input id="catalogueQuery" type="search" placeholder="Search an artist or album" required minlength="2"></label>
+          <label class="control-field">Name<input id="catalogueQuery" type="search" placeholder="Artist, album or source URL" maxlength="2048" required minlength="2"></label>
           <label class="check catalogue-local-filter"><input id="catalogueLocalOnly" type="checkbox" checked> Only items linked to my library</label>
           <p class="hint catalogue-filter-hint">Uses exact MusicBrainz IDs and cached links. Unindexed local relationships may not appear yet; uncheck to explore the full public catalogue.</p>
           <div class="catalogue-search-actions">
@@ -319,8 +319,8 @@
     <div class="row album-actions"><button id="albumRefresh" type="button" class="secondary">Refresh families</button></div>
     <div class="album-cluster-toolbar">
       <label class="check"><input type="checkbox" id="albumIncludeAssigned"> Preselect already-assigned recordings (manual selection is always possible)</label>
-      <label class="control-field album-cluster-search">Filter by music title
-        <input type="search" id="albumClusterSearch" placeholder="Find a song's album families" maxlength="100"></label>
+      <label class="control-field album-cluster-search">Filter music
+        <input type="search" id="albumClusterSearch" placeholder="Song title or URL" maxlength="2048"></label>
     </div>
     <p class="hint" id="albumClusterStatus" role="status" aria-live="polite">Loading MusicBrainz release-group families…</p>
     <div class="album-cluster-grid" aria-label="Album family workspace">
@@ -491,7 +491,7 @@
     <form id="graphSearchForm" class="graph-controls">
       <label>View<select id="graphView"><option value="downloaded">Downloaded library</option>
         <option value="catalogue">Entire cached catalogue</option></select></label>
-      <label>Filter artist or music<input id="graphQuery" type="search" placeholder="Artist, song, or album"></label>
+      <label>Filter artist or music<input id="graphQuery" type="search" maxlength="2048" placeholder="Artist, song, album or URL"></label>
       <label>Focus MusicBrainz ID (optional)<input id="graphFocus" type="text" placeholder="UUID"></label>
       <label>Nodes to display<input id="graphLimit" type="number" inputmode="numeric" min="1" max="10000" step="1" value="180" required>
         <small id="graphTotal" class="hint" role="status" aria-live="polite">Available in this neighborhood: calculating…</small></label>
@@ -818,7 +818,7 @@
   <p id="localMergeTitle" class="dialog-track"></p>
   <p class="hint">Select the same recording in this library. Its audio, identity and artwork stay unchanged. The unavailable video's discovery history, source links and playlist memberships follow it; the duplicate entry is removed.</p>
   <form id="localMergeSearchForm">
-    <label>Search local music<input id="localMergeQuery" type="search" maxlength="200" placeholder="Artist, title or source title"></label>
+    <label>Search local music<input id="localMergeQuery" type="search" maxlength="2048" placeholder="Artist, title or URL"></label>
     <button type="submit">Search</button>
   </form>
   <p id="localMergeStatus" role="status" aria-live="polite"></p>
@@ -873,7 +873,7 @@
 <dialog id="spotifyLinkDialog" class="wide-dialog">
   <div class="panel-heading compact"><h2>Link audio</h2><button id="spotifyCloseLink" type="button" class="secondary">Close</button></div>
   <p id="spotifyLinkTitle" class="dialog-track"></p>
-  <form id="spotifySearchForm" class="row"><label class="spotify-search">Find a confirmed recording in this library<input id="spotifySearch" type="search" maxlength="200" placeholder="Artist or title"></label><button type="submit">Search library</button></form>
+  <form id="spotifySearchForm" class="row"><label class="spotify-search">Find a confirmed recording in this library<input id="spotifySearch" type="search" maxlength="2048" placeholder="Artist, title or URL"></label><button type="submit">Search library</button></form>
   <div id="spotifyCandidates" class="spotify-results"></div>
   <div class="dialog-actions"><button id="spotifyCandidatePrev" type="button" class="secondary">Previous</button><span id="spotifyCandidatePage"></span><button id="spotifyCandidateNext" type="button" class="secondary">Next</button></div>
   <details class="spotify-setup"><summary>Use a YouTube video instead</summary>

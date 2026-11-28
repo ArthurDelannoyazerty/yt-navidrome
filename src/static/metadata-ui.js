@@ -604,9 +604,9 @@ window.MetadataUI = (() => {
   }
   function renderPicker() {
     if (!$("approvalPicker").open) return;
-    const query = $("approvalPickerSearch").value.trim().toLocaleLowerCase();
+    const query = $("approvalPickerSearch").value.trim();
     const items = ui.tracks.map((track, index) => ({track, index})).filter(({track}) =>
-      `${track.source_title || track.title || ""}\n${track.channel || ""}`.toLocaleLowerCase().includes(query));
+      IngestorUI.matchesLocalSearch(query, `${track.source_title || track.title || ""}\n${track.channel || ""}`, track.origins || []));
     const pages = Math.max(1, Math.ceil(items.length / PICKER_PAGE_SIZE));
     ui.pickerPage = Math.min(Math.max(1, ui.pickerPage), pages);
     $("approvalPickerList").replaceChildren(...items.slice((ui.pickerPage - 1) * PICKER_PAGE_SIZE, ui.pickerPage * PICKER_PAGE_SIZE).map(({track, index}) => {

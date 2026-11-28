@@ -1487,8 +1487,9 @@ async function loadIgnored(background = true) {
   if (!current()) return;
   state.ignoredRulesCount = entries.length;
   updateIgnoredCount();
-  const query = $("ignoredSearch").value.trim().toLocaleLowerCase();
-  const matching = entries.filter(entry => !query || `${entry.title} ${entry.mbid || ""} ${(entry.origins || []).map(origin => `${origin.title} ${origin.url}`).join(" ")}`.toLocaleLowerCase().includes(query));
+  const query = $("ignoredSearch").value.trim();
+  const matching = entries.filter(entry => IngestorUI.matchesLocalSearch(query,
+    `${entry.title} ${entry.mbid || ""}`, entry.origins || []));
   state.ignoredMaxPage = Math.max(1, Math.ceil(matching.length / 50));
   state.ignoredPage = Math.min(state.ignoredPage, state.ignoredMaxPage);
   $("ignoredPage").textContent = `Page ${state.ignoredPage} of ${state.ignoredMaxPage}`;
@@ -1538,8 +1539,9 @@ async function loadDisabledOrigins(background = true) {
   if (!current()) return;
   state.disabledCount = new Set(entries.map(entry => entry.track_id)).size;
   updateIgnoredCount();
-  const query = $("ignoredSearch").value.trim().toLocaleLowerCase();
-  const matching = entries.filter(entry => !query || `${entry.track_title || ""} ${entry.title} ${entry.url}`.toLocaleLowerCase().includes(query));
+  const query = $("ignoredSearch").value.trim();
+  const matching = entries.filter(entry => IngestorUI.matchesLocalSearch(query,
+    `${entry.track_title || ""} ${entry.title}`, [entry]));
   updateKeyedChildren($("disabledSources"), matching, {
     key: entry => entry.id, signature: stable, render: renderDisabledOrigin, background,
     empty: () => node("p", "No disabled download URLs.", "empty"),
