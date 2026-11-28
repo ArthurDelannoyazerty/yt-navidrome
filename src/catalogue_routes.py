@@ -182,7 +182,7 @@ def install_catalogue_routes(app, store, pipeline):
     pipeline.album_manager = albums
 
     @app.get("/api/catalogue/search")
-    async def search(user_id: str, kind: str = "artist", q: str = Query("", max_length=180),
+    async def search(user_id: str, kind: str = "artist", q: str = Query("", max_length=2048),
                      online: bool = False, local_only: bool = False):
         store.require_user(user_id)
         return await asyncio.to_thread(catalogue.search, kind, q, remote=online,
@@ -337,7 +337,7 @@ def install_catalogue_routes(app, store, pipeline):
 
     @app.get("/api/catalogue/graph")
     def graph(user_id: str, view: str = "downloaded", kinds: str = "artist,recording,release,release-group,work",
-              q: str = Query("", max_length=100), focus_id: str | None = None,
+              q: str = Query("", max_length=2048), focus_id: str | None = None,
               limit: int = Query(180, ge=1, le=MAX_GRAPH_NODES)):
         requested = kinds.split(",") if kinds else []
         if any(kind not in ENTITY_KINDS for kind in requested):
@@ -353,7 +353,7 @@ def install_catalogue_routes(app, store, pipeline):
     @app.get("/api/albums/clusters")
     def album_clusters(background_tasks: BackgroundTasks, response: Response,
                        user_id: str, include_assigned: bool = False,
-                       q: str = Query("", max_length=100),
+                       q: str = Query("", max_length=2048),
                        focus_id: str | None = None, refresh: bool = False,
                        detail_only: bool = False, lean: bool = False):
         # A standard DevTools Server-Timing header reveals whether latency is
@@ -399,7 +399,7 @@ def install_catalogue_routes(app, store, pipeline):
 
     @app.get("/api/albums/tracks")
     def album_tracks(user_id: str, source_id: str | None = None,
-                     include_assigned: bool = False, q: str = Query("", max_length=100),
+                     include_assigned: bool = False, q: str = Query("", max_length=2048),
                      offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=250)):
         return workspace.tracks(user_id, source_id=source_id,
                                 include_assigned=include_assigned, query=q,
