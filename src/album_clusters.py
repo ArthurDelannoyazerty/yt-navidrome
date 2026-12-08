@@ -29,6 +29,22 @@ CREATE TABLE IF NOT EXISTS album_track_locks (
 """
 MAX_CLUSTER_EDITIONS = 220
 
+# Family lists only need display metadata. Full MusicBrainz payloads can carry
+# hundreds of media tracks, relations and sibling releases; leave those in
+# SQLite until an exact edition is opened instead of decoding them for all
+# 3,000+ families on every cold workspace load.
+# Sparse search snippets are already cheap to decode; avoid running SQLite's
+# JSON extraction machinery for those small rows.
+DISPLAY_DATA_SQL = """CASE WHEN length(data)<=1024 THEN data ELSE json_object(
+    'title',json_extract(data,'$.title'),
+    'name',json_extract(data,'$.name'),
+    'aliases',json_extract(data,'$.aliases'),
+    'date',json_extract(data,'$.date'),
+    'country',json_extract(data,'$.country'),
+    'status',json_extract(data,'$.status'),
+    'release-group',json_object('id',json_extract(data,'$."release-group".id'))
+) END AS data"""
+
 
 def _chunks(items, size=350):
     items = list(items)
@@ -52,9 +68,9 @@ class AlbumClusters:
         self.manager = manager
         self.store = manager.store
         self.catalogue = manager.catalogue
-        # Read-only snapshots are library-scoped, short-lived, and never used by
-        # the plan/apply validation path. Avoid reloading thousands of cached
-        # MusicBrainz JSON blobs for each family/edition click.
+        # Read-only snapshots include the prepared family summaries as well as
+        # local rows. They are library-scoped, short-lived, and never used by
+        # the plan/apply validation path.
         self._snapshots = OrderedDict()
         self._snapshot_lock = threading.Lock()
         self._last_prefetch = {}
@@ -69,27 +85,28 @@ class AlbumClusters:
                 if saved and time.monotonic() - saved[0] < 8.0:
                     self._snapshots.move_to_end(key)
                     if timing is not None:
-                        timing["snapshot_cache_hit"] = True
-                        timing["local_db"] = 0.0
-                        timing["catalogue_db"] = 0.0
-                    return [dict(row) for row in saved[1]], saved[2]
+                        timing.update(snapshot_cache_hit=True, local_db=0.0,
+                                      catalogue_db=0.0, grouping=0.0)
+                    return saved[1]
         started = time.perf_counter()
         tracks = self._local_tracks(user_id, include_assigned)
         local_ms = (time.perf_counter() - started) * 1000
         started = time.perf_counter()
         catalogue_data = self._catalogue_data(tracks) if tracks else None
         catalogue_ms = (time.perf_counter() - started) * 1000
+        started = time.perf_counter()
+        snapshot = self._group(tracks, catalogue_data) if tracks else None
+        grouping_ms = (time.perf_counter() - started) * 1000
         if timing is not None:
-            timing["snapshot_cache_hit"] = False
-            timing["local_db"] = local_ms
-            timing["catalogue_db"] = catalogue_ms
+            timing.update(snapshot_cache_hit=False, local_db=local_ms,
+                          catalogue_db=catalogue_ms, grouping=grouping_ms)
         if use_cache:
             with self._snapshot_lock:
-                self._snapshots[key] = (time.monotonic(), [dict(row) for row in tracks], catalogue_data)
+                self._snapshots[key] = (time.monotonic(), snapshot)
                 self._snapshots.move_to_end(key)
                 while len(self._snapshots) > 4:
                     self._snapshots.popitem(last=False)
-        return tracks, catalogue_data
+        return snapshot
 
     def init(self):
         with self.store.db() as con:
@@ -186,7 +203,7 @@ class AlbumClusters:
                 ):
                     release_rec[row["target_id"]].add(row["source_id"])
                 for row in con.execute(
-                    f"""SELECT id,data FROM entities WHERE kind='recording'
+                    f"""SELECT id,{DISPLAY_DATA_SQL} FROM entities WHERE kind='recording'
                         AND id IN ({qs})""", chunk,
                 ):
                     recording_data[row["id"]] = json.loads(row["data"])
@@ -195,7 +212,7 @@ class AlbumClusters:
                 for chunk in _chunks(sorted(ids)):
                     qs = ",".join("?" for _ in chunk)
                     for row in con.execute(
-                        f"SELECT id,data FROM entities WHERE kind='release' AND id IN ({qs})", chunk
+                        f"SELECT id,{DISPLAY_DATA_SQL} FROM entities WHERE kind='release' AND id IN ({qs})", chunk
                     ):
                         release_data[row["id"]] = json.loads(row["data"])
                     for row in con.execute(
@@ -226,7 +243,7 @@ class AlbumClusters:
             for chunk in _chunks(sorted(family_ids)):
                 qs = ",".join("?" for _ in chunk)
                 for row in con.execute(
-                    f"""SELECT id,data FROM entities WHERE kind='release-group'
+                    f"""SELECT id,{DISPLAY_DATA_SQL} FROM entities WHERE kind='release-group'
                         AND id IN ({qs})""", chunk,
                 ):
                     group_data[row["id"]] = json.loads(row["data"])
@@ -261,22 +278,10 @@ class AlbumClusters:
             "linked_track_count": len(matched), "matched_count": len(matched) if complete else 0,
         }
 
-    def list(self, user_id, *, include_assigned=False, query="", focus_id=None,
-             background_tasks=None, use_cache=False, force_refresh=False,
-             detail_only=False, lean=False, timing=None):
-        started = time.perf_counter()
-        tracks, metadata = self._snapshot(
-            user_id, include_assigned, use_cache=use_cache,
-            force_refresh=force_refresh, timing=timing,
-        )
-        if not tracks:
-            if timing is not None:
-                timing["grouping"] = 0.0
-                timing["prefetch"] = 0.0
-            return {"clusters": [], "total_clusters": 0, "total_tracks": 0, "detail": None}
+    def _group(self, tracks, metadata):
+        """Prepare immutable family summaries once per read-only snapshot."""
         (release_rec, verified_rec, release_data, recording_data, groups, fetched,
          track_counts, group_data, group_releases) = metadata
-        started = time.perf_counter()
         by_recording = defaultdict(set)
         by_id = {row["id"]: row for row in tracks}
         for row in tracks:
@@ -323,7 +328,7 @@ class AlbumClusters:
 
         summaries, details = [], {}
         for family, member_ids in family_members.items():
-            members = [by_id[tid] for tid in member_ids]
+            members = [by_id[tid] for tid in sorted(member_ids)]
             rec_map = defaultdict(set)
             for row in members:
                 if row["mbid"]:
@@ -369,6 +374,37 @@ class AlbumClusters:
         summaries.sort(key=lambda row: (
             -row["pending"], -row["track_count"], row["title"].casefold(), row["id"],
         ))
+        return {"tracks": tracks, "by_id": by_id, "groups": groups,
+                "summaries": summaries, "details": details,
+                "family_editions": family_editions, "fetched": fetched,
+                "group_releases": group_releases,
+                "families": set(group_releases) & set(family_members)}
+
+    def list(self, user_id, *, include_assigned=False, query="", focus_id=None,
+             background_tasks=None, use_cache=False, force_refresh=False,
+             detail_only=False, lean=False, offset=None, limit=None, timing=None):
+        # Internal callers may still request the complete list. The HTTP API
+        # always supplies a bounded page size; filtering precedes pagination.
+        if limit is not None:
+            limit = min(200, max(1, int(limit)))
+        if offset is not None:
+            offset = max(0, int(offset))
+        snapshot = self._snapshot(
+            user_id, include_assigned, use_cache=use_cache,
+            force_refresh=force_refresh, timing=timing,
+        )
+        if snapshot is None:
+            if timing is not None:
+                timing["prefetch"] = 0.0
+                timing["page"] = 0.0
+            return {"clusters": [], "total_clusters": 0, "total_tracks": 0, "detail": None,
+                    "offset": 0, "limit": limit, "has_more": False}
+        started = time.perf_counter()
+        tracks, by_id, groups = (snapshot[key] for key in ("tracks", "by_id", "groups"))
+        summaries, details = snapshot["summaries"], snapshot["details"]
+        family_editions = snapshot["family_editions"]
+        fetched, group_releases, families = (snapshot[key] for key in
+                                             ("fetched", "group_releases", "families"))
         query = str(query or "").strip()[:MAX_LOCAL_QUERY]
         if query:
             identity = source_identity(query)
@@ -399,7 +435,16 @@ class AlbumClusters:
                 if not any(row["id"] == preferred for row in summaries):
                     preferred = next((row["id"] for row in summaries
                                       if focus_id in details[row["id"]][2]), None)
-            focus_id = preferred or (summaries[0]["id"] if summaries else None)
+            focus_id = preferred
+        if offset is None:
+            focused_index = next((i for i, row in enumerate(summaries)
+                                  if row["id"] == focus_id), 0)
+            offset = (focused_index // limit) * limit if limit else 0
+        if limit and offset >= len(summaries):
+            offset = max(0, (len(summaries) - 1) // limit) * limit
+        page = summaries[offset:offset + limit] if limit else summaries[offset:]
+        if focus_id is None:
+            focus_id = page[0]["id"] if page else None
         detail = None
         if focus_id is not None:
             members, editions, member_ids = details[focus_id]
@@ -407,18 +452,18 @@ class AlbumClusters:
                 row["not_found"], row["locked"], row["display_title"].casefold(), row["id"],
             ))
             detail = {
-                "id": focus_id, "tracks": members,
-                "releases": editions[:MAX_CLUSTER_EDITIONS],
+                "id": focus_id, "tracks": [dict(row) for row in members],
+                "releases": [{**row, "matched_track_ids": list(row["matched_track_ids"])}
+                             for row in editions[:MAX_CLUSTER_EDITIONS]],
                 "total_releases": len(editions),
                 "releases_truncated": len(editions) > MAX_CLUSTER_EDITIONS,
                 "release_group_id": focus_id if focus_id in group_releases else None,
             }
         if timing is not None:
-            timing["grouping"] = (time.perf_counter() - started) * 1000
+            timing["page"] = (time.perf_counter() - started) * 1000
         prefetch_started = time.perf_counter()
         all_releases = {rid for ids in family_editions.values() for rid in ids}
         focused_releases = family_editions.get(focus_id, set())
-        families = set(group_releases) & set(family_members)
         if background_tasks is None:
             # Preserve synchronous semantics for internal callers and tests.
             if all_releases:
@@ -473,9 +518,11 @@ class AlbumClusters:
         output = ([] if detail_only else
                   [{key: row[key] for key in
                     ("id", "title", "track_count", "candidate_count", "locked")}
-                   for row in summaries] if lean else summaries)
+                   for row in page] if lean else [dict(row) for row in page])
         return {"clusters": output, "total_clusters": len(summaries),
-                "total_tracks": len(tracks), "detail": detail}
+                "total_tracks": len(tracks), "detail": detail,
+                "offset": offset, "limit": limit,
+                "has_more": bool(limit and offset + len(page) < len(summaries))}
 
     def contradictions(self, user_id, *, limit=50, offset=0):
         """Only flag verified contradictions with a *complete* release tracklist.
@@ -537,6 +584,7 @@ class AlbumClusters:
         result = self.list(
             user_id, include_assigned=include_assigned, focus_id=anchor_id,
             use_cache=background_tasks is not None, background_tasks=background_tasks,
+            detail_only=True,
         )
         detail = result["detail"]
         if not detail or (detail["id"] != anchor_id and

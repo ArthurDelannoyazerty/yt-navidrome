@@ -13,6 +13,11 @@ Source artist/title, discovery tags and measured loudness are retained. Navidrom
 can play it and its exported playlists after the next scan, even while MusicBrainz
 is offline. Approval updates tags **at that same path**, avoiding a second
 Navidrome entry caused solely by a directory move.
+Navidrome song IDs, metadata-derived PIDs, and album IDs are different things.
+Ordinary approval and album assignment keep the song's library/path; intentionally
+merging two local copies keeps the canonical copy and removes the duplicate.
+See [Navidrome ID continuity and missing-file diagnosis](docs/navidrome-continuity.md)
+for the verified scanner behavior, read-only UUID lookup, and before/after ID audit.
 Public Spotify URLs are scanned without account setup; spotDL finds audio candidates
 that enter the same download and approval pipeline.
 
@@ -380,7 +385,7 @@ node --check src/static/ui-state.js
 node --check src/static/spotify-ui.js
 node --check src/static/metadata-ui.js
 node --check src/static/help-ui.js
-node --test tests/frontend_runtime.test.cjs tests/spotify_frontend.test.cjs tests/metadata_frontend.test.cjs tests/help_frontend.test.cjs
+node --test tests/frontend_runtime.test.cjs tests/spotify_frontend.test.cjs tests/metadata_frontend.test.cjs tests/catalogue_frontend.test.cjs tests/album_frontend.test.cjs tests/help_frontend.test.cjs
 # Requires Chrome/Chromium; set CHROME_PATH if it is not found automatically.
 REQUIRE_BROWSER=1 node --test tests/browser_ui.test.cjs
 ```

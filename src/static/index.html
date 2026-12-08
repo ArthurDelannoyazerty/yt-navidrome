@@ -328,6 +328,15 @@
         <div class="album-column-heading"><h3 id="albumClustersHeading">Families</h3>
           <small id="albumClusterCount"></small></div>
         <div id="albumClusterList" class="album-column-scroll" role="listbox" aria-label="Music and album families"></div>
+        <nav class="album-family-pagination" aria-label="Album family pages">
+          <div class="album-family-page-controls">
+            <button id="albumClusterPrev" type="button" class="secondary" disabled aria-label="Previous album family page">Previous</button>
+            <label>Page <input id="albumClusterPage" type="number" min="1" value="1" aria-label="Album family page"></label>
+            <span id="albumClusterPages">of 1</span>
+            <button id="albumClusterNext" type="button" class="secondary" disabled aria-label="Next album family page">Next</button>
+          </div>
+          <small id="albumClusterRange" role="status" aria-live="polite"></small>
+        </nav>
       </section>
       <section class="album-cluster-column album-edition-column" aria-labelledby="albumEditionsHeading">
         <div class="album-column-heading"><h3 id="albumEditionsHeading">Album editions</h3>

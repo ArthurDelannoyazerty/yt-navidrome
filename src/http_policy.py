@@ -7,6 +7,9 @@ from __future__ import annotations
 import os
 import random
 import time
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
@@ -16,6 +19,37 @@ import requests
 
 from store import Store
 from state_machines import cooldown_state
+
+
+MUSICBRAINZ_INTERACTIVE = 0
+MUSICBRAINZ_BACKGROUND = 10
+_musicbrainz_priority = ContextVar("musicbrainz_priority", default=None)
+
+
+class MusicBrainzPriority:
+    """One coalesced request can become interactive while waiting for a slot."""
+
+    def __init__(self, value=MUSICBRAINZ_BACKGROUND):
+        self.value = value
+        self.id = uuid.uuid4().hex
+
+    def promote(self, store):
+        self.value = MUSICBRAINZ_INTERACTIVE
+        # A foreground caller may join a background cache fetch that is already
+        # queued in another thread. Promote that exact request, without a second
+        # provider call or cancellation of the durable background work.
+        store.execute("UPDATE musicbrainz_waiters SET priority=? WHERE request_id=?",
+                      (self.value, self.id))
+
+
+@contextmanager
+def musicbrainz_priority(priority):
+    """Copied by asyncio.to_thread; does not affect unrelated async requests."""
+    token = _musicbrainz_priority.set(priority)
+    try:
+        yield
+    finally:
+        _musicbrainz_priority.reset(token)
 
 
 class ApiDeferred(requests.RequestException):
@@ -77,6 +111,7 @@ class HttpPolicy:
         self.failures = []
         self.deferred_failures = []
         self.deferred_until = 0.0
+        self.musicbrainz_priority = _musicbrainz_priority.get() or MusicBrainzPriority()
 
     def _defer(self, message: str, retry_at: float | None = None):
         retry_at = float(retry_at or (time.time() + 60))
@@ -105,24 +140,53 @@ class HttpPolicy:
     def _musicbrainz_slot(self):
         """Reserve only a due slot, shared with UI searches and beets processes.
 
-        Reserving a future slot before sleeping lets cancelled UI requests extend
-        the queue indefinitely. Recheck after every wait instead, including any
-        Retry-After imposed while another requester was sleeping.
+        Live searches take the next due slot before ingestion/catalogue work.
+        SQLite waiters cover isolated beets processes as well as UI threads.
+        They expire after a crash, and are removed on success or deferral. No
+        transaction is held during sleep, provider I/O or retry backoff.
+
+        Reserve no future slots: cancelled UI requests cannot extend the host
+        clock. Always recheck Retry-After, including after a priority promotion.
         """
         started = time.monotonic()
-        while True:
-            now = time.time()
-            with self.store.db() as con:
-                con.execute("BEGIN IMMEDIATE")
-                row = con.execute("SELECT next_at FROM api_clock WHERE host='musicbrainz.org'").fetchone()
-                wait = max(0, (row[0] if row else now) - now)
-                if cooldown_state(now + wait, now) == "READY":
-                    con.execute("INSERT INTO api_clock VALUES ('musicbrainz.org',?) "
-                                "ON CONFLICT(host) DO UPDATE SET next_at=excluded.next_at", (now + 1.1,))
+        waiter = uuid.uuid4().hex
+        requested_at = time.time()
+        waiting = True
+        try:
+            while True:
+                claimed = False
+                with self.store.db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    # Writer contention may have delayed BEGIN. Base spacing
+                    # on the actual lock-acquisition time, not an earlier read.
+                    now = time.time()
+                    con.execute("DELETE FROM musicbrainz_waiters WHERE expires_at<=?", (now,))
+                    con.execute("""INSERT INTO musicbrainz_waiters VALUES (?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET
+                        priority=excluded.priority,expires_at=excluded.expires_at""",
+                        (waiter, self.musicbrainz_priority.id, self.musicbrainz_priority.value,
+                         requested_at, now + 10))
+                    row = con.execute("SELECT next_at FROM api_clock WHERE host='musicbrainz.org'").fetchone()
+                    wait = max(0, (row[0] if row else now) - now)
+                    first = con.execute("""SELECT id FROM musicbrainz_waiters
+                        ORDER BY priority,requested_at,id LIMIT 1""").fetchone()
+                    if first[0] == waiter and cooldown_state(now + wait, now) == "READY":
+                        con.execute("INSERT INTO api_clock VALUES ('musicbrainz.org',?) "
+                                    "ON CONFLICT(host) DO UPDATE SET next_at=excluded.next_at", (now + 1.1,))
+                        con.execute("DELETE FROM musicbrainz_waiters WHERE id=?", (waiter,))
+                        claimed = True
+                if claimed:
+                    waiting = False
                     return
-            if wait > 5 or time.monotonic() - started > 5:
-                raise self._defer("musicbrainz.org: waiting for shared provider cooldown", now + max(wait, 1.1))
-            time.sleep(wait)
+                if wait > 5 or time.monotonic() - started > 5:
+                    raise self._defer("musicbrainz.org: waiting for shared provider cooldown",
+                                      now + max(wait, 1.1))
+                # If a higher-priority waiter has not claimed a ready slot yet,
+                # yield briefly instead of spinning or pushing the clock ahead.
+                time.sleep(wait if wait else 0.05)
+        finally:
+            if waiting:
+                self.store.execute("DELETE FROM musicbrainz_waiters WHERE id=?", (waiter,))
 
     def send(self, original, session, request, **kwargs):
         host = urlsplit(request.url).hostname or "unknown"

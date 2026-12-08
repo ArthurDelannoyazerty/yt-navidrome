@@ -894,7 +894,7 @@ class ApprovalPrefetch:
         elif kind == "search":
             result = await self.searcher.search(
                 args["entity"], args["title"], args["artist"], args["artist_id"],
-                args["page"], bypass_prefetch=True,
+                args["page"], bypass_prefetch=True, background=True,
             )
             with self._cleanup_lock:
                 if self._store(kind, job["cache_key"], result, SEARCH_TTL, expected_job=True):

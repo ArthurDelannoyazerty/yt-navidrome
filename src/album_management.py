@@ -439,7 +439,15 @@ class AlbumManager:
                         raise ValueError("Previous recording identity is already owned")
                 with self.store.db() as con:
                     con.execute("UPDATE album_changes SET status='UNDO_PREPARED' WHERE id=?", (change_id,))
-                atomic_copy(backup, destination)
+                # Navidrome's quick scanner only rereads a file whose mtime
+                # is newer than its last imported mtime. Restoring copy2's
+                # original timestamp would leave the selected album visible
+                # until a full scan. Touch a staged copy before publication,
+                # preserving the exact backed-up bytes and keeping the active
+                # path continuously available to the scanner.
+                atomic_copy(backup, staged)
+                os.utime(staged, None)
+                atomic_copy(staged, destination)
             elif digest != change["expected_sha"]:
                 raise ValueError("Audio changed after album approval; undo refused")
             return self._load_change(change_id, user_id)

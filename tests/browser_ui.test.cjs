@@ -310,13 +310,19 @@ async function fixtureServer(t, data) {
         const filter=(url.searchParams.get("q")||"").toLowerCase();
         const visible=all.filter(x=>!filter||x.tracks.some(t=>
           [t.display_title,t.original_title,t.english_title].join(" ").toLowerCase().includes(filter)));
-        const selected=visible.find(x=>x.id===url.searchParams.get("focus_id"))||visible[0];
-        result={clusters:url.searchParams.get("detail_only")==="true"?[]:visible.map(x=>
+        const focus=visible.find(x=>x.id===url.searchParams.get("focus_id"));
+        const limit=Number(url.searchParams.get("limit")||60);
+        let offset=url.searchParams.has("offset")?Number(url.searchParams.get("offset")):
+          focus?Math.floor(visible.indexOf(focus)/limit)*limit:0;
+        offset=Math.min(offset,Math.max(0,Math.floor((visible.length-1)/limit)*limit));
+        const page=visible.slice(offset,offset+limit),selected=focus||page[0];
+        result={clusters:url.searchParams.get("detail_only")==="true"?[]:page.map(x=>
             url.searchParams.get("lean")==="true"
               ? {id:x.summary.id,title:x.summary.title,track_count:x.summary.track_count,
                  candidate_count:x.summary.candidate_count,locked:x.summary.locked}
               : x.summary),
           total_clusters:visible.length,total_tracks:source.length,
+          offset,limit,has_more:offset+page.length<visible.length,
           detail:selected?{id:selected.id,tracks:selected.tracks,releases:selected.releases,
             total_releases:selected.releases.length,releases_truncated:false}:null};
       }
@@ -1829,7 +1835,7 @@ test("real browser: Approval removal requires the shared confirmation form", {ti
 });
 
 
-test("real browser: thousands of album families render progressively and fetch focused detail only", {timeout:60000}, async t => {
+test("real browser: thousands of album families use bounded pages and focused detail", {timeout:60000}, async t => {
   const chrome=await browser(t);if(!chrome)return;
   const data=fixtures(),count=260;
   data.albumTracks=Array.from({length:count},(_,i)=>({
@@ -1846,15 +1852,21 @@ test("real browser: thousands of album families render progressively and fetch f
   await chrome.until("document.querySelector('#user option[value=admin]')");
   await chrome.evaluate("document.querySelector('#user').value='admin';document.querySelector('#user').dispatchEvent(new Event('change'))");
   await chrome.evaluate("document.querySelector('[data-tab=album]').click()");
-  await chrome.until("document.querySelectorAll('.album-cluster-choice').length===90");
+  await chrome.until("document.querySelectorAll('.album-cluster-choice').length===60");
   assert.equal(await chrome.evaluate("document.querySelector('#albumClusterCount').textContent"),"260 groups");
-  assert.equal(await chrome.evaluate("document.querySelectorAll('.album-cluster-choice').length"),90,
-    "Do not build the full 260-family DOM during initial load");
-  await chrome.evaluate("document.querySelector('.album-clusters-more').click()");
-  await chrome.until("document.querySelectorAll('.album-cluster-choice').length===180");
+  assert.equal(await chrome.evaluate("document.querySelectorAll('.album-cluster-choice').length"),60,
+    "Do not transfer/render the full 260-family list during initial load");
+  await chrome.evaluate("document.querySelector('#albumClusterNext').click()");
+  await chrome.until("document.querySelector('#albumClusterPage').value==='2' && !document.querySelector('#albumClusterNext').disabled");
+  assert.equal(await chrome.evaluate("document.querySelectorAll('.album-cluster-choice').length"),60);
+  assert.equal(data.reads.some(path=>path.startsWith("/api/albums/clusters?")&&path.includes("offset=60")&&path.includes("limit=60")),true);
   await chrome.evaluate("document.querySelectorAll('.album-cluster-choice')[1].click()");
-  await chrome.until("document.querySelector('.album-cluster-choice[aria-selected=true]')?.textContent.includes('Family 1')");
+  await chrome.until("document.querySelector('.album-cluster-choice[aria-selected=true]')?.textContent.includes('Family 61')");
   assert.equal(data.reads.some(path=>path.startsWith("/api/albums/clusters?")&&path.includes("detail_only=true")),true,
     "Selecting an album family should not transfer every family summary again");
+  await chrome.evaluate("document.querySelector('#albumClusterPage').value='5';document.querySelector('#albumClusterPage').dispatchEvent(new Event('change'))");
+  await chrome.until("document.querySelectorAll('.album-cluster-choice').length===20 && document.querySelector('#albumClusterNext').disabled");
+  await chrome.send("Page.reload",{ignoreCache:true});
+  await chrome.until("document.querySelector('#albumClusterPage').value==='5' && document.querySelectorAll('.album-cluster-choice').length===20");
   assert.deepEqual(chrome.errors,[]);
 });

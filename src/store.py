@@ -281,6 +281,15 @@ CREATE TABLE IF NOT EXISTS api_clock (
  host TEXT PRIMARY KEY,
  next_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS musicbrainz_waiters (
+ id TEXT PRIMARY KEY,
+ request_id TEXT NOT NULL,
+ priority INTEGER NOT NULL,
+ requested_at REAL NOT NULL,
+ expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS musicbrainz_waiter_order
+ ON musicbrainz_waiters(priority,requested_at,id);
 CREATE TABLE IF NOT EXISTS quota (
  day TEXT PRIMARY KEY,
  used INTEGER NOT NULL
@@ -294,7 +303,7 @@ DROP_ORDER = [
     "origin_identity_rejections", "origin_metadata", "identification_reports", "integrity_issues", "ignored_origins", "ignored_tracks", "identity_history",
     "assets", "source_origins", "memberships", "track_origins", "tracks", "operation_receipts",
     "jobs", "sources", "state_transition_log",
-    "events", "settings", "api_clock", "quota", "users",
+    "events", "settings", "musicbrainz_waiters", "api_clock", "quota", "users",
 ]
 
 

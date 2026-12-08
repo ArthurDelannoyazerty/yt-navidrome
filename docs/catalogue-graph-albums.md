@@ -83,6 +83,40 @@ songs are never retagged by changing a preference or obtaining a new match.
 
 Physical duplicate merging by AcoustID is deliberately **not included**.
 
+### Large album workspaces
+
+The family sidebar loads **60 families per page**. Use **Previous**, **Next**,
+or the page number to move through a large library. The music filter searches
+the whole workspace before pagination, including cached album names and source
+URLs. Bookmarked family/edition links open the page containing that family.
+Changing pages preserves the selected edition and manual song choices in each
+family for the current browser session; changing library clears those drafts.
+
+The server returns only the current page and focused family. Clicking another
+family or polling its catalogue progress requests detail only, keeping the page
+in the browser. The server reuses prepared family grouping in its existing
+short-lived, library-scoped snapshot; the snapshot is never used to validate an
+album write. **Refresh families** bypasses it and changing an album lock
+invalidates it immediately. Large cached MusicBrainz payloads are projected to
+their display fields for family construction; complete tracklists and relations
+stay available in the catalogue for the exact-edition view.
+
+`GET /api/albums/clusters` accepts `offset` (zero-based) and `limit` (default 60,
+maximum 200), and returns `offset`, `limit`, `has_more`, and the filtered
+`total_clusters`. Omitting `offset` with `focus_id` locates that family's page.
+An offset beyond the current total falls back to the last page. `detail_only`
+omits summaries without dropping the focused family or total counts.
+
+In a synthetic local check with **4,854 recordings and 3,275 release groups**,
+the initial compact response decreased from 374,870 to 8,398 bytes (97.8%). A
+warm page request took about 6 ms versus 96 ms for the previous full-list
+regrouping; initial cold construction was about 475 ms in both versions. These
+are sample server timings, not production latency guarantees. First loading
+still reads the local relationship index so ordering, counts and filters cover
+the entire library; subsequent page requests reuse it while the snapshot is
+fresh. The `Server-Timing` header separates catalogue reads, grouping, and page
+selection to help diagnose the actual deployment.
+
 ## NixOS stable-path migration
 
 **Do not execute before you have successfully built and deployed an image that

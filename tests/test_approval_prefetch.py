@@ -148,27 +148,41 @@ def test_full_musicbrainz_search_page_is_cached_and_every_candidate_enqueued(db,
         assert len(requested) == 1, "Repeated Approval searches must reuse persistent cache"
 
 
-def test_waiting_searches_are_queued_not_sent_from_browser(db, monkeypatch):
+def test_live_search_bypasses_prefetch_backlog_and_keeps_background_work(db, monkeypatch):
+    from http_policy import HttpPolicy, MUSICBRAINZ_INTERACTIVE
+
     app = create_app(db, start_workers=False)
     with TestClient(app) as client:
         prefetch = app.state.approval_prefetch
         prefetch.workers_enabled = True
         searcher = app.state.musicbrainz_search
-        monkeypatch.setattr(searcher, "request",
-                            lambda *args: (_ for _ in ()).throw(AssertionError("Foreground provider call")))
+        calls = []
+
+        def request(*args):
+            calls.append(HttpPolicy(db).musicbrainz_priority.value)
+            return {"entity": "recording", "items": [], "total": 0,
+                    "page": 1, "limit": PAGE_SIZE}
+
+        monkeypatch.setattr(searcher, "request", request)
+        prefetch.enqueue_search("recording", "Unrelated waiting search", "", priority=0)
+        prefetch.enqueue_names([RECORDING], priority=0)
+        prefetch.enqueue_search("recording", "Queued Search", "", priority=20)
+        # A previously approved track's cache jobs and ingestion-time allowance
+        # must not put a live query at the tail of the background queue.
+        db.defer_api("musicbrainz.org:background-budget", time.time() + 60)
         params = {"user_id": "admin", "title": "Queued Search", "page": 1}
         first = client.get("/api/musicbrainz/search", params=params)
-        assert first.status_code == 202 and first.json()["pending"]
+        assert first.status_code == 200 and first.json()["total"] == 0
         second = client.get("/api/musicbrainz/search", params=params)
-        assert second.status_code == 202
+        assert second.status_code == 200 and second.json()["cache_status"] == "fresh"
+        assert calls == [MUSICBRAINZ_INTERACTIVE]
         with app.state.catalogue.db() as con:
-            jobs = list(con.execute("SELECT kind,state FROM approval_prefetch_jobs"))
-        assert jobs == [jobs[0]] and jobs[0]["kind"] == "search", "Do not duplicate queued searches"
+            jobs = list(con.execute("SELECT kind,state,cache_key FROM approval_prefetch_jobs"))
+        assert {job["kind"] for job in jobs} == {"search", "recording"}
+        assert all(job["state"] == "PENDING" for job in jobs)
+        assert any(job["cache_key"] == search_key(
+            "recording", "Unrelated waiting search", "", None, 1) for job in jobs)
         key = search_key("recording", "Queued Search", "", None, 1)
-        prefetch._store("search", key, {
-            "entity": "recording", "items": [], "total": 0,
-            "page": 1, "limit": PAGE_SIZE, "query_used": {"title": "Queued Search"},
-        }, SEARCH_TTL)
         cached = client.get("/api/musicbrainz/search", params=params)
         assert cached.status_code == 200 and cached.json()["total"] == 0
         assert cached.json()["cache_status"] == "fresh"
