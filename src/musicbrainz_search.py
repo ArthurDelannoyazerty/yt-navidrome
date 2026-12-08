@@ -15,7 +15,9 @@ from collections import OrderedDict
 
 import requests
 
-from http_policy import ApiDeferred, HttpPolicy
+from http_policy import (ApiDeferred, HttpPolicy, MusicBrainzPriority,
+                         MUSICBRAINZ_BACKGROUND, MUSICBRAINZ_INTERACTIVE,
+                         musicbrainz_priority)
 from state_machines import CACHE, cache_state
 from metadata_hints import clean_search_text, normalized_words
 from localized_names import preferred_english_name
@@ -137,6 +139,7 @@ class MusicBrainzSearch:
         self.store = store
         self.cache: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
         self.pending: dict[tuple, asyncio.Task] = {}
+        self.pending_priority: dict[tuple, MusicBrainzPriority] = {}
         self.prefetch = None  # Set by create_app after catalogue initialization.
 
     def request(self, entity: str, query: str, page: int) -> dict:
@@ -312,7 +315,7 @@ class MusicBrainzSearch:
             finally:
                 response.close()
 
-    async def _cached(self, key, request):
+    async def _cached(self, key, request, *, interactive=True):
         cached = self.cache.get(key)
         phase = cache_state(cached, key in self.pending, time.monotonic())
         if phase == "FRESH":
@@ -320,12 +323,20 @@ class MusicBrainzSearch:
             return copy.deepcopy(cached[1])
         if phase != "FETCHING":
             CACHE.send(phase, "fetch")
-            if len(self.pending) >= 4:
+            # Background cache warming cannot consume the live search budget.
+            # Both lanes remain bounded and identical lookups still coalesce.
+            pending_count = (sum(priority.value == MUSICBRAINZ_INTERACTIVE
+                                 for priority in self.pending_priority.values())
+                             if interactive else len(self.pending))
+            if pending_count >= 4:
                 raise ApiDeferred("MusicBrainz search is busy; retry shortly", retry_at=time.time() + 2)
+            priority = MusicBrainzPriority(
+                MUSICBRAINZ_INTERACTIVE if interactive else MUSICBRAINZ_BACKGROUND)
 
             async def fetch():
                 try:
-                    result = await asyncio.to_thread(request)
+                    with musicbrainz_priority(priority):
+                        result = await asyncio.to_thread(request)
                     CACHE.send("FETCHING", "resolve")
                     self.cache[key] = (time.monotonic() + 120, result)
                     self.cache.move_to_end(key)
@@ -337,11 +348,18 @@ class MusicBrainzSearch:
                     raise
                 finally:
                     self.pending.pop(key, None)
+                    self.pending_priority.pop(key, None)
 
             task = asyncio.create_task(fetch())
             task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             self.pending[key] = task
-        return copy.deepcopy(await asyncio.shield(self.pending[key]))
+            self.pending_priority[key] = priority
+        else:
+            task = self.pending[key]
+            priority = self.pending_priority[key]
+            if interactive and priority.value != MUSICBRAINZ_INTERACTIVE:
+                await asyncio.to_thread(priority.promote, self.store)
+        return copy.deepcopy(await asyncio.shield(task))
 
     def request_recording_names(self, recording_id):
         """Exact MusicBrainz original/English names for a Beets candidate.
@@ -426,7 +444,7 @@ class MusicBrainzSearch:
         return await self._cached(("artist_lookup", identity, 0), lambda: self.request_artist(identity))
 
     async def search(self, entity="recording", title="", artist="", artist_id=None, page=1,
-                     *, bypass_prefetch=False):
+                     *, bypass_prefetch=False, background=False):
         if type(page) is not int or not 1 <= page <= 100:
             raise ValueError("Search page must be between 1 and 100")
         # Validate raw inputs before normalization so a long request cannot evade limits.
@@ -451,12 +469,14 @@ class MusicBrainzSearch:
             # Always determine fallback from the first page. Pagination therefore
             # cannot silently drop an artist just because a later page is empty.
             key = (entity, query, 1)
-            result = await self._cached(key, lambda q=query: self.request(entity, q, 1))
+            result = await self._cached(key, lambda q=query: self.request(entity, q, 1),
+                                        interactive=not background)
             tried.append(strategy)
             if result.get("items") or result.get("total", 0) > 0:
                 break
         if page != 1:
-            result = await self._cached((entity, query, page), lambda: self.request(entity, query, page))
+            result = await self._cached((entity, query, page), lambda: self.request(entity, query, page),
+                                        interactive=not background)
         result["query_used"] = {"title": actual_title, "artist": actual_artist, "artist_id": artist_id}
         result["query_strategy"] = strategy
         result["fallbacks_tried"] = tried

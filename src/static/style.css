@@ -712,6 +712,12 @@ figcaption { font-size: 12px; color: var(--muted); padding-top: 12px; }
 .album-cluster-choice-body {min-width:0;display:grid;gap:4px;}
 .album-cluster-name {font-size:12px;font-weight:650;line-height:1.4;overflow-wrap:anywhere;}
 .album-cluster-choice-body small {font-size:10px;color:var(--muted);line-height:1.35;}
+.album-family-pagination {padding:10px;border-top:1px solid var(--border);display:grid;gap:7px;}
+.album-family-page-controls {display:flex;align-items:center;justify-content:center;gap:5px;flex-wrap:wrap;font-size:11px;}
+.album-family-page-controls button {padding:5px 7px;font-size:11px;}
+.album-family-page-controls label {display:flex;align-items:center;gap:4px;}
+.album-family-page-controls input {width:52px;padding:5px;}
+.album-family-pagination small {text-align:center;color:var(--muted);font-size:10px;}
 .album-edition-choice {width:100%;text-align:left;display:flex;flex-direction:column;gap:8px;
   white-space:normal;font-weight:normal;color:inherit;background:transparent;
   border:1px solid var(--border);border-radius:9px;padding:12px 11px;margin-bottom:9px;

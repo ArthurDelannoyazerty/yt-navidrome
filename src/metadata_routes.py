@@ -167,20 +167,15 @@ def install_metadata_routes(app, store):
                     await asyncio.to_thread(prefetch.remember_search_owner,
                                             track_id, entity, title, artist, artist_id, page)
             if prefetch.workers_enabled:
-                # Never send a foreground provider request merely to render a
-                # MusicBrainz table. Return a cached page immediately or let the
-                # one durable worker perform a rate-limited search.
+                # Cached pages stay instant (including stale pages, revalidated
+                # in background). A live cache miss has its own interactive
+                # request lane; it must not wait behind catalogue/name warming
+                # or that worker's ingestion-time background allowance.
                 cached = await asyncio.to_thread(
                     prefetch.cached_search, entity, title, artist, artist_id, page)
                 if cached is not None:
                     await asyncio.to_thread(prefetch.enqueue_result_names, cached, priority=2)
                     return JSONResponse(cached, headers={"Cache-Control": "no-store"})
-                await asyncio.to_thread(
-                    prefetch.enqueue_search, entity, title, artist, artist_id, page, priority=0)
-                return JSONResponse(
-                    {"pending": True, "retry_after": 3,
-                     "message": "MusicBrainz search queued. Existing matches remain available."},
-                    status_code=202, headers={"Cache-Control": "no-store", "Retry-After": "3"})
             result = await searcher.search(entity, title, artist, artist_id, page)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except ApiDeferred as exc:

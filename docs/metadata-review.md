@@ -46,6 +46,23 @@ All requests, including artist confirmation, use the existing shared
 MusicBrainz HTTP policy and limiter. Identical requests coalesce and results are
 cached briefly. Rate limits or provider errors do not cause a broader search.
 
+Live search cache misses use a foreground request lane. They do not wait for
+the Approval prefetch worker, catalogue cache warming, or the background
+allowance used while approvals are processing. The shared SQLite request gate
+gives waiting live searches the next available MusicBrainz slot before those
+background requests, including requests from isolated beets processes. Existing
+background jobs retain their place and retry state, and resume when live demand
+drains. An identical background search already waiting for a slot is promoted
+and reused instead of fetched twice. An HTTP request already in flight cannot
+be interrupted.
+
+This priority does not bypass MusicBrainz's 1.1-second request spacing, a shared
+`Retry-After`, or provider cooldowns. Slot waits remain bounded; the browser gets
+a retry response during a long cooldown. Temporary waiter leases are removed
+on completion/deferral and expire after a process crash. Cached search pages,
+including stale pages, are still returned immediately; stale pages refresh in
+the existing durable background queue.
+
 ## Evidence available during review
 
 Automatic choices include:

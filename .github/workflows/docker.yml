@@ -24,7 +24,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p validation
-          node --test tests/router.test.cjs tests/frontend_runtime.test.cjs tests/spotify_frontend.test.cjs tests/metadata_frontend.test.cjs tests/catalogue_frontend.test.cjs tests/help_frontend.test.cjs | tee validation/frontend-tests.txt
+          node --test tests/router.test.cjs tests/frontend_runtime.test.cjs tests/spotify_frontend.test.cjs tests/metadata_frontend.test.cjs tests/catalogue_frontend.test.cjs tests/album_frontend.test.cjs tests/help_frontend.test.cjs | tee validation/frontend-tests.txt
       - name: Run real-browser interaction and layout checks
         timeout-minutes: 3
         run: timeout 150s node --test tests/browser_ui.test.cjs
@@ -63,6 +63,23 @@ jobs:
           fpcalc_binary="$(find "$extract_dir" -type f -name fpcalc -print -quit)"
           test -n "$fpcalc_binary"
           install -m 755 "$fpcalc_binary" "$bin_dir/fpcalc"
+
+          # Exercise real Navidrome scans after approval, album changes and
+          # undo. Pin the upstream archive; fixtures disable external services
+          # and use temporary databases/music only.
+          navidrome_archive="$RUNNER_TEMP/navidrome.tar.gz"
+          curl --fail --show-error --silent --location --retry 3 \
+            --connect-timeout 15 --max-time 90 \
+            "https://github.com/navidrome/navidrome/releases/download/v0.65.0/navidrome_0.65.0_linux_amd64.tar.gz" \
+            --output "$navidrome_archive"
+          echo "27a0509daa301c42a8e2b72acbec5152ac549b53f34f882eb48354c68ee7a3e8  $navidrome_archive" \
+            | sha256sum -c -
+          navidrome_extract="$RUNNER_TEMP/ci-navidrome-extracted"
+          mkdir -p "$navidrome_extract"
+          tar -xzf "$navidrome_archive" -C "$navidrome_extract"
+          install -m 755 "$navidrome_extract/navidrome" "$bin_dir/navidrome"
+          "$bin_dir/navidrome" --version
+          echo "NAVIDROME_BINARY=$bin_dir/navidrome" >> "$GITHUB_ENV"
 
           echo "$bin_dir" >> "$GITHUB_PATH"
           export PATH="$bin_dir:$PATH"

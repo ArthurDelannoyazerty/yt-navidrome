@@ -14,10 +14,10 @@ window.AlbumUI = (() => {
     el.addEventListener("click",()=>Promise.resolve().then(callback).catch(error=>notice(error.message,true)));
     return el;
   };
-  const CLUSTER_BATCH_SIZE=90;
+  const CLUSTER_PAGE_SIZE=60;
   const ui={user:null,serial:0,clusters:[],detail:null,focus:null,work:new Map(),
     preview:null,searchTimer:null,pollTimer:null,familyTimer:null,preferences:[],sources:[],fetching:false,
-    navCount:CLUSTER_BATCH_SIZE,navScope:null};
+    offset:0,totalClusters:0,hasMore:false,navScope:null};
   const active=(user,serial)=>state.user===user && ui.user===user &&
     state.tab==="album" && ui.serial===serial;
   const currentRoute = (familyId=ui.focus,editionId=ui.focus?clusterWork().selected:null) => ({
@@ -156,67 +156,75 @@ window.AlbumUI = (() => {
       counts.selected.length+" checked for this edition"+
       (counts.hiddenOrange?" (including "+counts.hiddenOrange+" hidden orange moves)":"")+".";
   }
-  function renderNavigation(preserveScroll=false){
-    const list=$("albumClusterList"),oldScroll=list.scrollTop;
+  function renderPagination(){
+    const pages=Math.max(1,Math.ceil(ui.totalClusters/CLUSTER_PAGE_SIZE));
+    $("albumClusterPrev").disabled=ui.fetching||ui.offset===0;
+    $("albumClusterNext").disabled=ui.fetching||!ui.hasMore;
+    $("albumClusterPage").value=String(Math.floor(ui.offset/CLUSTER_PAGE_SIZE)+1);
+    $("albumClusterPage").max=String(pages);
+    $("albumClusterPage").disabled=ui.fetching||!ui.totalClusters;
+    $("albumClusterPages").textContent="of "+pages;
+    $("albumClusterRange").textContent=ui.totalClusters
+      ? (ui.offset+1)+"–"+(ui.offset+ui.clusters.length)+" of "+ui.totalClusters+" families"
+      : "No matching families";
+  }
+  function renderNavigation(){
+    const list=$("albumClusterList");
     list.replaceChildren();
-    const i=ui.clusters.findIndex(x=>x.id===ui.focus),count=ui.clusters.length;
-    $("albumClusterCount").textContent=count+" groups";
-    // Render the first page immediately, then progressively reveal more as
-    // users scroll. Creating 3,565 button DOM nodes at once is unnecessary.
-    ui.navCount=Math.min(count,Math.max(CLUSTER_BATCH_SIZE,ui.navCount,i+1));
-    for(let index=0;index<ui.navCount;index++){
+    const i=ui.clusters.findIndex(x=>x.id===ui.focus);
+    $("albumClusterCount").textContent=ui.totalClusters+" groups";
+    // The server returns only this page. Both JSON transfer and live DOM work
+    // stay bounded, even with thousands of album families.
+    for(let index=0;index<ui.clusters.length;index++){
       const cluster=ui.clusters[index],row=button("",()=>selectCluster(cluster.id),
         "album-cluster-choice"+(cluster.id===ui.focus?" is-active":""));
       row.setAttribute("role","option");
       row.setAttribute("aria-selected",String(cluster.id===ui.focus));
-      row.append(element("span",String(index+1).padStart(2,"0"),"album-cluster-number"));
+      row.append(element("span",String(ui.offset+index+1).padStart(2,"0"),"album-cluster-number"));
       const info=element("span",null,"album-cluster-choice-body");
       info.append(element("span",cluster.title,"album-cluster-name"));
       info.append(element("small",cluster.track_count+" tracks · "+cluster.candidate_count+" editions"+
         (cluster.locked?" · "+cluster.locked+" locked":"")));
       row.append(info);list.append(row);
     }
-    if(ui.navCount<count){
-      const more=button("Show more families ("+(count-ui.navCount)+" remaining)",()=>{
-        ui.navCount=Math.min(count,ui.navCount+CLUSTER_BATCH_SIZE);
-        renderNavigation(true);
-      },"secondary album-clusters-more");
-      more.setAttribute("aria-label","Show more album families");
-      list.append(more);
-    }
-    if(preserveScroll)list.scrollTop=oldScroll;
-    else if(i>=0)list.scrollTop=Math.max(0,i*65-100);
+    list.scrollTop=i>=0?Math.max(0,i*65-100):0;
+    renderPagination();
   }
-  // The full family list remains available by scrolling or filtering; only
-  // the currently viewed slice is constructed as live DOM nodes.
-  $("albumClusterList").addEventListener("scroll",()=>{
-    const list=$("albumClusterList");
-    if(ui.navCount<ui.clusters.length &&
-       list.scrollTop+list.clientHeight>=list.scrollHeight-180){
-      ui.navCount=Math.min(ui.clusters.length,ui.navCount+CLUSTER_BATCH_SIZE);
-      renderNavigation(true);
-    }
-  });
-  async function loadClusters(focus=ui.focus,{refresh=false,detailOnly=false}={}){
+  async function changePage(offset){
+    if(ui.fetching||offset===ui.offset){renderPagination();return;}
+    if(await loadClusters(null,{offset}) && ui.focus)saveRoute();
+  }
+  async function loadClusters(focus=ui.focus,{refresh=false,detailOnly=false,offset=null}={}){
     if(!ui.user)return;
     const user=ui.user,serial=++ui.serial;
     const navScope=JSON.stringify([
       $("albumIncludeAssigned").checked,$("albumClusterSearch").value.trim()
     ]);
     const compact=detailOnly&&Boolean(ui.clusters.length)&&ui.navScope===navScope;
-    if(ui.navScope!==navScope){ui.navScope=navScope;ui.navCount=CLUSTER_BATCH_SIZE;}
     const query=new URLSearchParams({user_id:user,
       include_assigned:String($("albumIncludeAssigned").checked),
-      q:$("albumClusterSearch").value.trim(),lean:"true"});
+      q:$("albumClusterSearch").value.trim(),lean:"true",limit:String(CLUSTER_PAGE_SIZE)});
     if(focus)query.set("focus_id",focus);
+    // A deep link omits offset so the API locates the page containing it.
+    if(compact)query.set("offset",String(ui.offset));
+    else if(offset!==null)query.set("offset",String(offset));
     if(refresh)query.set("refresh","true");
     if(compact)query.set("detail_only","true");
-    ui.fetching=true;
-    notice("Building clusters from exact cached MusicBrainz relationships…");
+    ui.fetching=true;renderPagination();
+    notice(compact?"Loading album family…":"Loading album families…");
     try {
       const response=await api("/api/albums/clusters?"+query);
       if(!active(user,serial))return;
-      if(!compact)ui.clusters=response.clusters||[];
+      if(compact && response.detail && !ui.clusters.some(row=>row.id===response.detail.id)){
+        return loadClusters(response.detail.id);
+      }
+      if(!compact){
+        ui.clusters=response.clusters||[];
+        ui.offset=response.offset||0;
+        ui.navScope=navScope;
+      }
+      ui.totalClusters=response.total_clusters||0;
+      ui.hasMore=Boolean(response.has_more);
       ui.focus=response.detail?.id||null;
       ui.detail=response.detail||null;
       if (ui.focus && window.IngestorRouter?.read()?.tab === "album" &&
@@ -232,13 +240,13 @@ window.AlbumUI = (() => {
       renderAll();
       if(work?.selected)void loadEdition(work.selected);
       if(ui.detail?.cache_progress?.discovering_editions) scheduleFamilyRefresh();
+      return true;
     } catch(error){if(active(user,serial))notice(error.message,true);}
-    finally{if(active(user,serial))ui.fetching=false;}
+    finally{if(active(user,serial)){ui.fetching=false;renderPagination();}}
   }
   async function selectCluster(id){
     if(!id||id===ui.focus)return;
-    await loadClusters(id,{detailOnly:true});
-    if(ui.focus===id)saveRoute();
+    if(await loadClusters(id,{detailOnly:true}) && ui.focus===id)saveRoute();
   }
   function renderAlbums(){
     const body=$("albumReleaseList");body.replaceChildren();
@@ -321,7 +329,7 @@ window.AlbumUI = (() => {
     ui.familyTimer=setTimeout(()=>{
       if(!active(user,serial)||ui.focus!==focus)return;
       if($("albumValidateDialog").open){scheduleFamilyRefresh();return;}
-      void loadClusters(focus);
+      void loadClusters(focus,{detailOnly:true});
     },12000);
   }
   function renderSelected(){
@@ -781,7 +789,7 @@ window.AlbumUI = (() => {
     clearTimeout(ui.familyTimer);ui.familyTimer=null;
     ui.searchTimer=null;ui.pollTimer=null;
     ui.user=null;ui.clusters=[];ui.detail=null;ui.focus=null;ui.preview=null;
-    ui.navCount=CLUSTER_BATCH_SIZE;ui.navScope=null;
+    ui.offset=0;ui.totalClusters=0;ui.hasMore=false;ui.navScope=null;
     ui.work.clear();ui.sources=[];ui.preferences=[];ui.fetching=false;
     $("albumIncludeAssigned").checked=false;$("albumOnlyGreen").checked=false;
     $("albumClusterSearch").value="";$("albumReleaseSearchInput").value="";
@@ -888,6 +896,14 @@ window.AlbumUI = (() => {
     }).catch(error=>{lockState.textContent=error.message;});
   }
 
+  $("albumClusterPrev").addEventListener("click",()=>changePage(Math.max(0,ui.offset-CLUSTER_PAGE_SIZE)));
+  $("albumClusterNext").addEventListener("click",()=>changePage(ui.offset+CLUSTER_PAGE_SIZE));
+  $("albumClusterPage").addEventListener("change",()=>{
+    const pages=Math.max(1,Math.ceil(ui.totalClusters/CLUSTER_PAGE_SIZE));
+    const requested=Number($("albumClusterPage").value);
+    const page=Number.isFinite(requested)?Math.min(pages,Math.max(1,Math.trunc(requested))):1;
+    void changePage((page-1)*CLUSTER_PAGE_SIZE);
+  });
   $("albumRefresh").addEventListener("click",()=>loadClusters(ui.focus,{refresh:true}));
   $("albumIncludeAssigned").addEventListener("change",()=>{
     const hasChoices=[...ui.work.values()].some(w=>w.unchecked.size||w.manual.size);
@@ -896,13 +912,12 @@ window.AlbumUI = (() => {
       return;
     }
     ui.work.clear();ui.focus=null;ui.detail=null;
-    void loadClusters(null).then(()=>saveRoute(true));
+    void loadClusters(null).then(loaded=>{if(loaded)saveRoute(true);});
   });
   $("albumClusterSearch").addEventListener("input",()=>{
     clearTimeout(ui.searchTimer);
     ui.searchTimer=setTimeout(async()=>{
-      await loadClusters(null);
-      if(ui.focus)saveRoute(true);
+      if(await loadClusters(null))saveRoute(true);
     },280);
   });
   $("albumOnlyGreen").addEventListener("change",()=>{
