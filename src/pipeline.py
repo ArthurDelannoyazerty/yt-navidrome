@@ -78,6 +78,7 @@ class Pipeline:
         self.downloader = DownloaderRuntime(store)
         self.spotdl = SpotDLRuntime(store)
         self.album_manager = None  # installed by catalogue_routes
+        self.audio_analysis = None  # independent inference, serial tag publication
         self.stopping = asyncio.Event()
         self.children: set[asyncio.Task] = set()
         self.job_tasks: dict[int, asyncio.Task] = {}
@@ -898,6 +899,10 @@ class Pipeline:
         self.store.job_checkpoint(job["id"])
         payload = json.loads(job["payload"])
         mode = payload.get("mode", "ingest")
+        if mode == "audio_analysis":
+            from audio_analysis_publish import process
+            await process(self, job)
+            return
         if mode == "artwork":
             from artwork_jobs import process
             await process(self, job)
@@ -1246,6 +1251,8 @@ class Pipeline:
             try:
                 await task
                 self.store.finish_job(job["id"])
+                if self.audio_analysis and payload.get("mode") != "audio_analysis":
+                    self.audio_analysis.wake.set()
                 if job["kind"] == "track":
                     self.queue_receipt_followup(self.store.operation_receipt(payload.get("operation")))
             except asyncio.CancelledError:

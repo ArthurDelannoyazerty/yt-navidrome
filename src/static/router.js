@@ -35,6 +35,10 @@
     if (!tab) return null;
     const query = new URLSearchParams(search);
     const result = {user, tab};
+    if (tab === "language") {
+      if (rest.length) return null;
+      return {user, tab: "catalogue", section: "language"};
+    }
     if (tab === "music") {
       if (rest.length === 1 && rest[0] === "ignored") result.ignored = true;
       else if (rest.length === 1) result.trackId = rest[0];
@@ -48,6 +52,15 @@
       if (query.has("status")) result.status = stringParam(query, "status", 40);
       if (query.has("q")) result.q = stringParam(query, "q", 2048);
     } else if (tab === "catalogue") {
+      if (rest.length === 1 && ["cache", "language", "audio-analysis"].includes(rest[0])) {
+        result.section = rest[0];
+        if (result.section === "audio-analysis") {
+          if (query.has("q")) result.q = stringParam(query, "q", 200);
+          if (query.has("status")) result.status = stringParam(query, "status", 40);
+          if (query.has("page")) result.page = integer(query.get("page"), 1, 100000);
+        }
+        return result;
+      }
       if (rest.length && (rest.length !== 2 || !kinds.has(rest[0]))) return null;
       if (rest.length) [result.kind, result.entityId] = rest;
       if (query.has("q")) result.q = stringParam(query, "q", 2048);
@@ -80,6 +93,7 @@
 
   function build(route) {
     if (!route || !validUser(route.user) || !Object.hasOwn(pages, route.tab)) return null;
+    if (route.tab === "language") route = {...route, tab: "catalogue", section: "language"};
     const base = "/libraries/" + safe(route.user) + "/" + pages[route.tab];
     let suffix = "", query = new URLSearchParams();
     const id = value => validSegment(value) ? "/" + safe(value) : "";
@@ -96,6 +110,15 @@
       add("q", route.q, 2048);
       add("status", route.status && route.status !== "NEEDS_APPROVAL" ? route.status : "", 40);
     } else if (route.tab === "catalogue") {
+      if (["cache", "language", "audio-analysis"].includes(route.section)) {
+        suffix = "/" + route.section;
+        if (route.section === "audio-analysis") {
+          add("q", route.q, 200);
+          add("status", route.status && route.status !== "all" ? route.status : "", 40);
+          if (route.page > 1) query.set("page", String(integer(route.page, 1, 100000)));
+        }
+        return base + suffix + (query.toString() ? "?" + query.toString() : "");
+      }
       if (kinds.has(route.kind) && validSegment(route.entityId))
         suffix = "/" + safe(route.kind) + id(route.entityId);
       add("q", route.q, 2048);

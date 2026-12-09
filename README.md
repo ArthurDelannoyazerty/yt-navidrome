@@ -35,6 +35,32 @@ publication without redownloading or replacing their choices. No live library
 files are reclassified during the schema upgrade. Temporary publication and
 playlist export can be retried after an interruption.
 
+## Automatic audio analysis
+
+Approved music is enriched automatically in the background, including the
+existing library. **Catalogue → Audio analysis** shows progress, paginated
+results and recoverable errors. No extra approval or manual feature editing is
+required. The local CPU worker estimates BPM, musical key, style genres, mood,
+energy, danceability and instrumental character. MusicBrainz recording/selected
+album genres take precedence over local genre predictions.
+
+Anime, video game and film soundtrack labels are added to the ordinary genre
+tags when the approved metadata supports them. Unknown origin stays unclassified;
+"orchestral" or a model's "cinematic" prediction does not prove a soundtrack's
+origin. Personal stars are untouched and no embeddings are stored.
+
+The Docker image includes a separate pinned Essentia runtime. Its five verified
+model files (about 25 MB) download once into persistent state. Inference uses
+one CPU at lower priority and at most 180 seconds of each track. Audio never
+leaves the server. Retagging and album changes reuse cached measurements; tag
+publication keeps the existing path and encoded audio, with crash recovery.
+
+See [automatic enrichment and deployment](docs/audio-analysis.md), the
+[engine/model details](docs/audio-analysis-engine.md), and the optional
+[Navidrome custom tag configuration](docs/audio-analysis-navidrome.toml).
+The extra scores are always visible in the importer. Custom Navidrome fields
+can support smart playlists, but do not automatically become new Feishin columns.
+
 ## Core model
 
 The application separates four concepts:
@@ -563,6 +589,10 @@ Its locally bundled Canvas graph supports draggable spring physics, soft
 connectivity-based layers, mouse-wheel zoom, node lookup, and bounded views up
 to the available neighborhood count (with a 10,000-node safety ceiling). The last
 view and Obsidian-style force settings persist locally per browser and user.
+
+Catalogue has four URL-addressable sections: **Library / cache search**,
+**Cache status**, **Language**, and **Audio analysis**. Old Language bookmarks
+continue to work. Only the visible section loads/polls its workspace.
 
 Album candidate comparison uses confirmed recording IDs and locally cached
 release relationships. Release selection is distinct from recording approval;

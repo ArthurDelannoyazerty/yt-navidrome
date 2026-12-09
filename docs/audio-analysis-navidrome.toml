@@ -1,0 +1,30 @@
+# Merge these entries into the existing Navidrome configuration, then run one
+# full scan. In Docker, Navidrome reads /data/navidrome.toml by default.
+# Source: https://www.navidrome.org/docs/usage/customtags/
+# BPM, GENRE, MOOD and INITIALKEY already have built-in mappings in Navidrome
+# 0.65.0. These extra fields are available to Navidrome smart playlists; adding
+# a mapping does not create new standard columns in every client (Feishin etc.).
+# Model scores are in [0, 1], not Spotify features or listening preferences.
+
+[Tags.Energy]
+Aliases = ["energy"]
+Type = "float"
+Album = false
+
+[Tags.Danceability]
+Aliases = ["danceability"]
+Type = "float"
+Album = false
+
+[Tags.Instrumentalness]
+Aliases = ["instrumentalness"]
+Type = "float"
+Album = false
+
+[Tags.SoundtrackContext]
+Aliases = ["soundtrack_context"]
+Album = false
+
+[Tags.IngestorGenreSource]
+Aliases = ["ingestor_genre_source"]
+Album = false
