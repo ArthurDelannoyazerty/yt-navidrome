@@ -3,14 +3,14 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const vm = require("node:vm");
-const {TABS, tabNames, helpSectionNames, helpLinkNames} = require("./navigation_contract.cjs");
+const {TABS, HELP_TOPICS, tabNames, helpSectionNames, helpLinkNames} = require("./navigation_contract.cjs");
 
 const renderer = vm.createContext({});
 vm.runInContext(readFileSync(require.resolve("../src/static/pele-flowchart.js"), "utf8"), renderer);
 
 function setup() {
   const panel = {hidden: true}, container = {}, status = {}, scripts = [], mounts = [], windowEvents = {};
-  const topics=TABS.map(id=>{
+  const topics=HELP_TOPICS.map(id=>{
     const attributes={href:"#help-"+id};
     return {dataset:{topic:id},listeners:{},getAttribute:key=>attributes[key]??null,
       setAttribute(key,value){attributes[key]=String(value);},
@@ -114,16 +114,16 @@ test("Help menu has one reachable section for each application tab", () => {
   const html = readFileSync(require.resolve("../src/static/index.html"), "utf8");
   const tabs=tabNames(html),topics=helpSectionNames(html),links=helpLinkNames(html);
   assert.deepEqual(tabs, TABS);
-  assert.deepEqual(topics, TABS);
-  assert.deepEqual(links, TABS);
+  assert.deepEqual(topics, HELP_TOPICS);
+  assert.deepEqual(links, HELP_TOPICS);
   assert.equal(new Set(tabs).size, TABS.length);
-  assert.equal(new Set(topics).size, TABS.length);
+  assert.equal(new Set(topics).size, HELP_TOPICS.length);
   assert.match(html, /id="workflowDiagram"/);
   assert.match(html, /id="spotifyRedirect"/);
   assert.match(html, /id="help-language"/);
   assert.match(html, /ORIGINALTITLE/);
   assert.doesNotMatch(html, /id="catalogueLanguagePreview"/,
-    "Language controls must not remain embedded in Catalogue");
+    "Old duplicated Language controls must not return");
 });
 
 
@@ -148,7 +148,7 @@ test("Help covers the recording-first workflow, safe album overrides and recover
   const html=readFileSync(require.resolve("../src/static/index.html"),"utf8");
   const sections=new Map([...html.matchAll(/^        <section id="help-([a-z]+)" class="help-topic"[\s\S]*?^        <\/section>/gm)]
     .map(match=>[match[1],match[0]]));
-  assert.equal(sections.size,TABS.length);
+  assert.equal(sections.size,HELP_TOPICS.length);
   const essential={
     music:["Recommended recording and album workflow","Approve the recording","Choose the album","browser Back and Forward"],
     approval:["First metadata step","Approve without an album","does not invent an album","Original source metadata"],

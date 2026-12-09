@@ -6,6 +6,7 @@ window.CatalogueUI = (() => {
     busy: false, serial: 0, prefetchTimer: null, cacheActionPending: false,
     failedLoading: false, failedSerial: 0, failedTotal: null, failedVisible: 0,
     contradictionsSerial: 0, contradictionsVisible: 0, contradictionsTotal: null };
+  const cacheVisible = () => state.tab === "catalogue" && (!window.CatalogueTabs || state.catalogueView === "cache");
   const current = (user, serial) => user === state.user && serial === ui.serial;
   const element = (tag, text, cls) => {
     const e = document.createElement(tag);
@@ -26,6 +27,7 @@ window.CatalogueUI = (() => {
   }
   function leave() {
     clearTimeout(ui.prefetchTimer); ui.prefetchTimer = null;
+    ui.serial++;
     ui.failedSerial++; ui.failedLoading = false;
     ui.contradictionsSerial++;
     byId("approvalCacheConfirm").hidden = true;
@@ -71,19 +73,19 @@ window.CatalogueUI = (() => {
     retry.type = "button";
     retry.addEventListener("click", async () => {
       const user = ui.user;
-      if (!user || state.tab !== "catalogue" || retry.disabled) return;
+      if (!user || !cacheVisible() || retry.disabled) return;
       retry.disabled = true;
       try {
         await api("/api/musicbrainz/approval-prefetch-retry", {
           user_id: user, job_id: item.job_id
         });
-        if (ui.user !== user || state.tab !== "catalogue") return;
+        if (ui.user !== user || !cacheVisible()) return;
         message("Request requeued at low priority for 3 more attempts.",
           false, "approvalFailedNotice");
         await refreshFailedJobs(true);
         void refreshPrefetchStatus();
       } catch (error) {
-        if (ui.user === user && state.tab === "catalogue") {
+        if (ui.user === user && cacheVisible()) {
           retry.disabled = false;
           message(error.message || String(error), true, "approvalFailedNotice");
         }
@@ -93,7 +95,7 @@ window.CatalogueUI = (() => {
     return row;
   }
   async function refreshFailedJobs(reset = true) {
-    if (!ui.user || state.tab !== "catalogue" ||
+    if (!ui.user || !cacheVisible() ||
         !byId("approvalFailedSection").open || ui.failedLoading) return;
     const user = ui.user, serial = ++ui.failedSerial, offset = reset ? 0 : ui.failedVisible;
     ui.failedLoading = true;
@@ -101,7 +103,7 @@ window.CatalogueUI = (() => {
       const result = await api("/api/musicbrainz/approval-prefetch-failures?" +
         new URLSearchParams({user_id: user, limit: "50", offset: String(offset)}));
       if (serial !== ui.failedSerial || user !== ui.user ||
-          state.tab !== "catalogue" || !byId("approvalFailedSection").open) return;
+          !cacheVisible() || !byId("approvalFailedSection").open) return;
       const list = byId("approvalFailedList");
       if (reset) list.replaceChildren();
       for (const item of result.items || []) list.append(failedEntry(item));
@@ -111,21 +113,21 @@ window.CatalogueUI = (() => {
       byId("approvalFailedMore").hidden = ui.failedVisible >= ui.failedTotal;
       if (!ui.failedTotal) list.append(element("p", "No disabled requests.", "hint"));
     } catch (error) {
-      if (serial === ui.failedSerial && user === ui.user && state.tab === "catalogue")
+      if (serial === ui.failedSerial && user === ui.user && cacheVisible())
         message(error.message || String(error), true, "approvalFailedNotice");
     } finally {
       if (serial === ui.failedSerial) ui.failedLoading = false;
     }
   }
   async function refreshPrefetchStatus() {
-    if (!(ui.user && state.tab === "catalogue")) return;
+    if (!(ui.user && cacheVisible())) return;
     const user = ui.user;
     let data = null;
     try {
       const response = await fetch("/api/musicbrainz/approval-prefetch-status?user_id=" +
         encodeURIComponent(user), {cache:"no-store"});
       data = await response.json();
-      if (!(ui.user && state.tab === "catalogue") || user !== ui.user) return;
+      if (!(ui.user && cacheVisible()) || user !== ui.user) return;
       if (!response.ok) throw Error("Cache progress temporarily unavailable");
       const done = Number(data.completed || 0), total = Number(data.total || 0);
       const queued = Number(data.queued || 0), retrying = Number(data.deferred || 0);
@@ -157,10 +159,10 @@ window.CatalogueUI = (() => {
         "Shared Catalogue database: " + bytes(data.catalogue_db_bytes) + " on disk. " +
         "Total grows as new candidates are discovered.";
     } catch (_) {
-      if ((ui.user && state.tab === "catalogue")) byId("approvalPrefetchStatus").textContent =
+      if ((ui.user && cacheVisible())) byId("approvalPrefetchStatus").textContent =
         "Could not read cache progress. Approval is still available.";
     }
-    if ((ui.user && state.tab === "catalogue") && user === ui.user) {
+    if ((ui.user && cacheVisible()) && user === ui.user) {
       clearTimeout(ui.prefetchTimer);
       void refreshProgress().catch(() => {});
       // Poll quickly while there is active work; throttle idle polling.
@@ -178,7 +180,7 @@ window.CatalogueUI = (() => {
     if (!ui.cacheActionPending) cacheCleanupNotice();
   }
   async function prepareCacheCleanup() {
-    if (!(ui.user && state.tab === "catalogue") || ui.cacheActionPending) return;
+    if (!(ui.user && cacheVisible()) || ui.cacheActionPending) return;
     const user = ui.user; ui.cacheActionPending = true;
     byId("approvalCacheClean").disabled = true;
     byId("approvalCacheConfirm").hidden = true;
@@ -188,7 +190,7 @@ window.CatalogueUI = (() => {
         encodeURIComponent(user), {cache:"no-store"});
       const plan = await response.json();
       if (!response.ok || plan.error) throw Error(plan.error || "Cleanup preview unavailable");
-      if (!(ui.user && state.tab === "catalogue") || user !== ui.user) return;
+      if (!(ui.user && cacheVisible()) || user !== ui.user) return;
       byId("approvalCacheImpact").textContent =
         "Remove " + num(plan.remove_entries) + " unused cached items (" +
         bytes(plan.reclaim_bytes) + ") and " + num(plan.remove_queued) + " obsolete jobs. " +
@@ -201,7 +203,7 @@ window.CatalogueUI = (() => {
       byId("approvalCacheConfirm").hidden = false;
       cacheCleanupNotice("Review the numbers and confirm, or cancel.");
     } catch (error) {
-      if ((ui.user && state.tab === "catalogue") && user === ui.user)
+      if ((ui.user && cacheVisible()) && user === ui.user)
         cacheCleanupNotice(error.message || String(error), true);
     } finally {
       ui.cacheActionPending = false;
@@ -209,7 +211,7 @@ window.CatalogueUI = (() => {
     }
   }
   async function performCacheCleanup() {
-    if (!(ui.user && state.tab === "catalogue") || ui.cacheActionPending || byId("approvalCacheConfirm").hidden) return;
+    if (!(ui.user && cacheVisible()) || ui.cacheActionPending || byId("approvalCacheConfirm").hidden) return;
     const user = ui.user; ui.cacheActionPending = true;
     byId("approvalCacheConfirmButton").disabled = true;
     byId("approvalCacheClean").disabled = true;
@@ -221,7 +223,7 @@ window.CatalogueUI = (() => {
       });
       const result = await response.json();
       if (!response.ok || result.error) throw Error(result.error || "Cleanup failed");
-      if (!(ui.user && state.tab === "catalogue") || user !== ui.user) return;
+      if (!(ui.user && cacheVisible()) || user !== ui.user) return;
       byId("approvalCacheConfirm").hidden = true;
       cacheCleanupNotice("Removed " + num(result.remove_entries) + " cached items (" +
         bytes(result.reclaim_bytes) + ") and " + num(result.remove_queued) +
@@ -229,7 +231,7 @@ window.CatalogueUI = (() => {
       clearTimeout(ui.prefetchTimer); ui.prefetchTimer = null;
       void refreshPrefetchStatus();
     } catch (error) {
-      if ((ui.user && state.tab === "catalogue") && user === ui.user)
+      if ((ui.user && cacheVisible()) && user === ui.user)
         cacheCleanupNotice(error.message || String(error), true);
     } finally {
       ui.cacheActionPending = false;
@@ -279,12 +281,14 @@ window.CatalogueUI = (() => {
   async function enter() {
     if (!state.user) return;
     if (ui.user === state.user) {
+      if (!cacheVisible()) return;
       void refreshPrefetchStatus();
       void loadContradictions(true);
       return;
     }
     reset();
     ui.user = state.user;
+    if (!cacheVisible()) return;
     void refreshPrefetchStatus();
     void loadContradictions(true);
     const user = ui.user, serial = ui.serial;
@@ -341,6 +345,7 @@ window.CatalogueUI = (() => {
     return row;
   }
   async function openEntity(kind, id) {
+    await window.CatalogueTabs?.select("search", {noHistory: true, skipEnter: true});
     const user = state.user, serial = ui.serial;
     const box = byId("catalogueDetail");
     box.replaceChildren(element("p", `Loading ${kind} details...`, "hint"));
@@ -452,7 +457,7 @@ window.CatalogueUI = (() => {
     byId("catalogueResultsHeightValue").textContent = `${value} px`;
   }
   byId("catalogueContradictions").addEventListener("toggle",()=>{
-    if(state.tab==="catalogue"&&ui.user)void loadContradictions(true);
+    if(cacheVisible()&&ui.user)void loadContradictions(true);
   });
   byId("catalogueContradictionMore").addEventListener("click",()=>loadContradictions(false));
   byId("approvalFailedSection").addEventListener("toggle", () => {

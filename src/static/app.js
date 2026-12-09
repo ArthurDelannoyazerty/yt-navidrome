@@ -8,12 +8,13 @@ let restoringRoute = false;
 let bootstrappingRoute = true;
 let routeRevision = 0;
 function pageRoute(tab, extra = {}) {
-  return {user: state.user, tab, ...extra};
+  return {user: state.user, tab, ...(tab === "catalogue" ? {section: state.catalogueView} : {}), ...extra};
 }
 function routeWrite(route, replace = false) {
   if (!restoringRoute && state.user) Router?.write(route, {replace});
 }
 function updateNavigationLinks() {
+  window.CatalogueTabs?.updateLinks();
   for (const tab of document.querySelectorAll(".tab")) {
     const destination = Router?.build({user: state.user, tab: tab.dataset.tab});
     if (destination) tab.href = destination;
@@ -52,6 +53,7 @@ const accountFlow = new IngestorUI.StateMachine("library-selection", "loading", 
 });
 const state = {
   user: "",
+  catalogueView: "search",
   get tab() { return navigation.state; },
   set tab(value) { navigation.send(value); },
   get musicView() { return musicView.state; },
@@ -262,8 +264,12 @@ function updateKeyedChildren(container, items, {key, signature, render, backgrou
 }
 
 function setTab(name, activateApproval = true, {skipEnter = false, noHistory = false} = {}) {
+  if (name === "language") {
+    name = "catalogue";
+    window.CatalogueTabs?.select("language", {noHistory: true, skipEnter: true});
+  }
   if (state.tab === "approval" && name !== "approval") window.MetadataUI?.leave();
-  if (state.tab === "catalogue" && name !== "catalogue") window.CatalogueUI?.leave();
+  if (state.tab === "catalogue" && name !== "catalogue") window.CatalogueTabs?.leave();
   if (state.tab === "album" && name !== "album") window.AlbumUI?.leave();
   if (state.tab === "graph" && name !== "graph") window.GraphUI?.leave();
   state.tab = name;
@@ -279,7 +285,7 @@ function setTab(name, activateApproval = true, {skipEnter = false, noHistory = f
   }
   if (!skipEnter) {
     if (name === "approval" && activateApproval) guard(() => window.MetadataUI?.enter())();
-    if (name === "catalogue") guard(() => window.CatalogueUI?.enter())();
+    if (name === "catalogue") guard(() => window.CatalogueTabs?.enter())();
     if (name === "album") guard(() => window.AlbumUI?.enter())();
     if (name === "language") guard(() => window.LanguageUI?.enter())();
     if (name === "graph") guard(() => window.GraphUI?.enter())();
@@ -376,6 +382,7 @@ function changeUser() {
   window.MetadataUI?.reset();
   window.ArtworkUI?.reset();
   window.CatalogueUI?.reset();
+  window.CatalogueTabs?.reset();
   window.AlbumUI?.reset();
   window.LanguageUI?.reset();
   window.GraphUI?.reset();
@@ -449,7 +456,7 @@ function changeUser() {
   if (!bootstrappingRoute && !restoringRoute) {
     routeWrite(pageRoute(state.tab));
     if (state.tab === "album") guard(() => window.AlbumUI?.enter())();
-    if (state.tab === "catalogue") guard(() => window.CatalogueUI?.enter())();
+    if (state.tab === "catalogue") guard(() => window.CatalogueTabs?.enter())();
     if (state.tab === "graph") guard(() => window.GraphUI?.enter())();
     if (state.tab === "language") guard(() => window.LanguageUI?.enter())();
   }

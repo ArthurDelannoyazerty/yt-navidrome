@@ -1,0 +1,7 @@
+# Isolated CPU analysis runtime; never resolved into the API/beets environment.
+# 1438 only ships CPython 3.14 wheels; 1389 includes the project's CPython 3.13.
+essentia-tensorflow==2.1b6.dev1389
+numpy==2.2.6
+PyYAML==6.0.2
+six==1.17.0
+mutagen==1.47.0

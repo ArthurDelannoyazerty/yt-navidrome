@@ -15,6 +15,9 @@ const routes = [
   {user,tab:"approval",trackId:a,status:"ALL"},
   {user,tab:"catalogue",kind:"recording",entityId:b},
   {user,tab:"catalogue",kind:"release-group",entityId:a,q:"IM25",localOnly:true},
+  {user,tab:"catalogue",section:"cache"},
+  {user,tab:"catalogue",section:"language"},
+  {user,tab:"catalogue",section:"audio-analysis",q:"Anime",status:"failed",page:3},
   {user,tab:"album"},
   {user,tab:"album",familyId:a},
   {user,tab:"album",familyId:a,editionId:b,includeAssigned:true,q:"Business"},
@@ -22,7 +25,7 @@ const routes = [
   {user,tab:"graph",view:"catalogue",q:"日本語",kinds:"recording,release-group",limit:400},
   {user,tab:"sources",sourceId:a},
   {user,tab:"help",topic:"approval"},
-  ...["language","activity","maintenance","help","sources","graph","catalogue"].map(tab=>({user,tab})),
+  ...["activity","maintenance","help","sources","graph","catalogue"].map(tab=>({user,tab})),
 ];
 
 test("each feature and selected item has a canonical, round-tripping URL",()=>{
@@ -35,7 +38,7 @@ test("each feature and selected item has a canonical, round-tripping URL",()=>{
     assert.equal(parsed.user, user, url);
     assert.equal(parsed.tab, route.tab, url);
     for(const field of ["trackId","familyId","editionId","entityId","sourceId","kind","topic",
-                         "q","status","page","view","focus","kinds","limit"]){
+                         "q","status","page","section","view","focus","kinds","limit"]){
       if(route[field]!==undefined)assert.equal(parsed[field],route[field],url+" "+field);
     }
     if(route.ignored)assert.equal(parsed.ignored,true);
@@ -97,4 +100,14 @@ test("pasted source URLs with long share parameters round trip through local fil
     const built=new URL(Router.build({user,tab,q}),"https://example.test");
     assert.equal(Router.parse(built.pathname,built.search).q,q);
   }
+});
+
+
+test("old Language bookmarks canonicalize into the Catalogue Language section",()=>{
+  const parsed=Router.parse("/libraries/admin/language");
+  assert.deepEqual(parsed,{user,tab:"catalogue",section:"language"});
+  assert.equal(Router.build(parsed),"/libraries/admin/catalogue/language");
+  assert.equal(Router.build({user,tab:"language"}),"/libraries/admin/catalogue/language");
+  assert.equal(Router.parse("/libraries/admin/catalogue/cache/nested"),null);
+  assert.equal(Router.parse("/libraries/admin/catalogue/audio-analysis/other"),null);
 });

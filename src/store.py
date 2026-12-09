@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from audio_tags import REPAIRABLE_ISSUES
+from audio_analysis_schema import SCHEMA as AUDIO_ANALYSIS_SCHEMA
 from artwork import SCHEMA as ARTWORK_SCHEMA, Artwork, transfer_origin
 from library_query import track_where
 from common import LIBRARY, STATE, utcnow, user_name
@@ -24,7 +25,7 @@ from state_machines import (
     guard_schema, validate_database,
 )
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 class JobCancelled(RuntimeError):
@@ -297,6 +298,7 @@ CREATE TABLE IF NOT EXISTS quota (
 """
 
 DROP_ORDER = [
+    "audio_analysis_tracks", "audio_analysis_cache",
     "spotify_audio_links",
     "artwork_preferences", "artwork_candidates",
     "metadata_artist_aliases",
@@ -384,7 +386,7 @@ class Store:
                 con.execute("PRAGMA foreign_keys=ON")
                 tables = set()
 
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, SCHEMA_VERSION):
                 raise RuntimeError(
                     f"Unsupported database schema {version}; expected {SCHEMA_VERSION}. "
                     "Restore a backup or run a supported migration."
@@ -471,13 +473,15 @@ class Store:
                     spotify_migration = "ALTER TABLE track_origins ADD COLUMN is_discovery INTEGER NOT NULL DEFAULT 1;\n"
             if version == 9:
                 self.backup_database("schema-v9")
+            if version == 10:
+                self.backup_database("schema-v10")
             validate_database(con)
             backfill = "" if version >= 9 else (
                 "INSERT OR IGNORE INTO source_origins(source_id,origin_id) "
                 "SELECT source_id,origin_id FROM memberships;\n"
             )
             # Attribution backfill, guards and version advance commit together.
-            con.executescript("BEGIN IMMEDIATE;\n" + spotify_migration + SCHEMA + METADATA_SCHEMA + ARTWORK_SCHEMA
+            con.executescript("BEGIN IMMEDIATE;\n" + spotify_migration + SCHEMA + METADATA_SCHEMA + ARTWORK_SCHEMA + AUDIO_ANALYSIS_SCHEMA
                               + backfill + guard_schema()
                               + f"\nPRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;")
             con.executemany(
@@ -1171,7 +1175,9 @@ class Store:
                 query += (" AND (kind!='track' OR stage!='identifying' "
                           "OR json_extract(payload,'$.stop_after_commit')=1)")
             query += (" ORDER BY CASE WHEN json_extract(payload,'$.stop_after_commit')=1 "
-                      "THEN 0 WHEN kind='purge_source' THEN 1 ELSE 2 END,id LIMIT 1")
+                      "THEN 0 WHEN kind='purge_source' THEN 1 "
+                      "WHEN json_extract(payload,'$.mode')='audio_analysis' THEN 3 "
+                      "ELSE 2 END,id LIMIT 1")
             row = con.execute(query, (time.time(),)).fetchone()
             if not row:
                 return None

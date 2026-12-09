@@ -1,5 +1,5 @@
 "use strict";
-const {TABS, helpPaths} = require("./navigation_contract.cjs");
+const {TABS, HELP_TOPICS, helpPaths} = require("./navigation_contract.cjs");
 // Run the real, dependency-free UI in the Chrome shipped on GitHub's runner.
 // API fixtures keep layout and interaction regressions independent of providers.
 const test = require("node:test");
@@ -238,6 +238,11 @@ async function fixtureServer(t, data) {
         }
         const parts = url.pathname.split("/");
         const current = data.tracks.find(track => track.id === parts[3]);
+        if (url.pathname === "/api/audio-analysis/retry") {
+          for (const item of data.analysisResults || [])
+            if (["failed", "blocked"].includes(item.status) && (!payload.track_id || payload.track_id === item.track_id)) item.status = "queued";
+          result = {queued:1};
+        }
         if (url.pathname === "/api/catalogue/language-review-start") {
           data.languageRunId = "review-background-run";
           data.languageStoredReview = {state:"ready", result:data.languagePreview};
@@ -345,6 +350,19 @@ async function fixtureServer(t, data) {
         const limit = Number(url.searchParams.get("limit")||100);
         result = {total:list.length,offset,limit,items:list.slice(offset,offset+limit),
           has_more:offset+limit<list.length};
+      }
+      else if (url.pathname === "/api/audio-analysis") {
+        const all = data.analysisResults || [];
+        const status = url.searchParams.get("status") || "all", q = (url.searchParams.get("q") || "").toLowerCase();
+        const rows = all.filter(item => (status === "all" || item.status === status) &&
+          (!q || (item.title + " " + item.artist).toLowerCase().includes(q)));
+        const page_size = Number(url.searchParams.get("page_size") || 50);
+        const pages = Math.max(1, Math.ceil(rows.length / page_size));
+        const page = Math.min(pages, Number(url.searchParams.get("page") || 1));
+        const counts = {eligible:all.length, complete:0, queued:0, running:0, failed:0, blocked:0};
+        for (const item of all) counts[item.status] = (counts[item.status] || 0) + 1;
+        result = {enabled:true, engine:{available:true,version:"fixture",message:"Local analysis ready."},
+          counts, page, pages, page_size, total:rows.length, items:rows.slice((page-1)*page_size,page*page_size)};
       }
       else if (url.pathname === "/api/catalogue/progress") result = data.catalogueProgress || {counts:{}, active:[]};
       else if (url.pathname === "/api/catalogue/graph") result = data.graph || {nodes:[], edges:[], owned_recording_count:0, truncated:false};
@@ -956,10 +974,10 @@ test("real browser: Language review distinguishes changes and enables only a ver
   await chrome.send("Page.navigate", {url: origin});
   await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value === ''");
   await chrome.evaluate("document.querySelector('#user').value='admin'; document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=language]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=language]').click()");
   await chrome.until("document.querySelector('#languageReview') && !document.querySelector('#languageReview').disabled");
-  assert.equal(await chrome.evaluate("document.querySelector('#cataloguePanel #languageReview') !== null"), false,
-    "Language controls are not in the Catalogue panel");
+  assert.equal(await chrome.evaluate("document.querySelector('#cataloguePanel #languageReview') !== null"), true,
+    "Language controls belong to the Catalogue panel");
   await chrome.evaluate("document.querySelector('#languageReview').click()");
   await chrome.until("document.querySelector('#languageCountNames').textContent==='3'");
   assert.equal(await chrome.evaluate("document.querySelector('#languageCountScanned').textContent"),"18");
@@ -1033,7 +1051,7 @@ test("real browser: full Language list scrolls and Change all queues only review
   await chrome.send("Page.navigate",{url:origin});
   await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value === ''");
   await chrome.evaluate("document.querySelector('#user').value='admin'; document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=language]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=language]').click()");
   await chrome.until("!document.querySelector('#languageReview').disabled");
   await chrome.evaluate("document.querySelector('#languageReview').click()");
   await chrome.until("document.querySelectorAll('#languageNameChangesList .language-change-row').length===80");
@@ -1118,7 +1136,7 @@ test("real browser: completed Language row uses light-red Reverse and queues exa
   await chrome.send("Page.navigate",{url:origin});
   await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value === ''");
   await chrome.evaluate("document.querySelector('#user').value='admin';document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=language]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=language]').click()");
   await chrome.until("document.querySelector('#languageNameChangesList .language-reverse-button')");
   assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesList .language-reverse-button').textContent"),"Reverse");
   assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesList .language-reverse-button').disabled"),false);
@@ -1191,7 +1209,7 @@ test("real browser: all twenty search candidates hydrate with one local request 
   assert.ok(requests.some(x=>x.includes(identity(19))),"The last candidate must be hydrated");
   assert.equal(data.reads.filter(x=>x.startsWith("/api/musicbrainz/recording-names?")||
                                      x.startsWith("/api/musicbrainz/artist-names?")).length,0);
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=cache]').click()");
   await chrome.until("document.querySelector('#approvalCacheCompleted').textContent.includes('120 / 1,920')");
   assert.match(await chrome.evaluate("document.querySelector('#approvalPrefetchStatus').textContent"),/624 waiting tracks/);
   assert.deepEqual(chrome.errors,[]);
@@ -1230,7 +1248,7 @@ test("real browser: Catalogue cache synchronization shows progress and safe clea
   await chrome.send("Page.navigate",{url:origin});
   await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value===''");
   await chrome.evaluate("document.querySelector('#user').value='admin';document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=cache]').click()");
   await chrome.until("document.querySelector('#approvalCacheQueue').textContent.includes('1,800 / 1,920')");
   assert.match(await chrome.evaluate("document.querySelector('#approvalCacheCompleted').textContent"),/120 \/ 1,920/);
   assert.equal(await chrome.evaluate("document.querySelector('#approvalCacheDeferred').textContent"),"77");
@@ -1276,7 +1294,7 @@ test("real browser: prefetch metrics remain available with no waiting approvals 
   await chrome.send("Page.navigate",{url:origin});
   await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value===''");
   await chrome.evaluate("document.querySelector('#user').value='admin';document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=cache]').click()");
   await chrome.until("document.querySelector('#approvalCacheQueue').textContent.includes('30 / 42')");
   assert.match(await chrome.evaluate("document.querySelector('#approvalPrefetchStatus').textContent"),/paused for 52s/);
   assert.equal(await chrome.evaluate("document.querySelector('#approvalCacheSize').textContent"),"2.0 MiB");
@@ -1434,7 +1452,7 @@ test("real browser: failed MusicBrainz prefetch dropdown retries one request wit
   await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value===''");
   await chrome.evaluate("document.querySelector('#user').value='admin';document.querySelector('#user').dispatchEvent(new Event('change'))");
   await chrome.until("document.querySelectorAll('#tracks tr[data-key]').length===1");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=cache]').click()");
   await chrome.until("document.querySelector('#approvalFailedCount').textContent==='2'");
   assert.equal(await chrome.evaluate("document.querySelector('#approvalFailedSection').open"),false);
   await chrome.evaluate("document.querySelector('#approvalFailedSection > summary').click()");
@@ -1577,7 +1595,7 @@ test("real browser: six album membership colors, individual checkboxes and Valid
   await chrome.until("!document.querySelector('#albumPreferenceSave').disabled");
   await chrome.evaluate("document.querySelector('#albumPreferredRelease').value='"+b+"';document.querySelector('#albumPreferenceSave').click()");
   await chrome.until("document.querySelector('#albumPreferenceStatus').textContent.includes('preference saved')");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click()");
+  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=cache]').click()");
   await chrome.until("document.querySelector('#catalogueContradictionCount').textContent==='1'");
   await chrome.evaluate("document.querySelector('#catalogueContradictions summary').click()");
   await chrome.until("document.querySelectorAll('.catalogue-contradiction-row').length===1");
@@ -1805,7 +1823,7 @@ test("real browser: Help topics keep canonical URLs, selection and scroll throug
   await chrome.send("Page.reload",{ignoreCache:true});
   await chrome.until("document.querySelector('#user')?.value==='admin' && document.querySelector('.help-sidebar a[data-topic=album]')?.getAttribute('aria-current')==='location'");
   assert.equal(await chrome.evaluate("document.querySelectorAll('.help-sidebar [aria-current=location]').length"),1);
-  assert.deepEqual(await chrome.evaluate("Array.from(document.querySelectorAll('.help-sidebar a')).map(a=>a.dataset.topic)"),TABS);
+  assert.deepEqual(await chrome.evaluate("Array.from(document.querySelectorAll('.help-sidebar a')).map(a=>a.dataset.topic)"),HELP_TOPICS);
   await chrome.send("Page.navigate",{url:origin+base+"/not-a-topic"});
   await chrome.until("document.querySelector('#user')?.value==='admin' && document.querySelector('#notice')?.textContent.includes('Unknown Help topic')");
   assert.equal(await chrome.evaluate("document.querySelectorAll('.help-sidebar [aria-current=location]').length"),1);
@@ -1868,5 +1886,58 @@ test("real browser: thousands of album families use bounded pages and focused de
   await chrome.until("document.querySelectorAll('.album-cluster-choice').length===20 && document.querySelector('#albumClusterNext').disabled");
   await chrome.send("Page.reload",{ignoreCache:true});
   await chrome.until("document.querySelector('#albumClusterPage').value==='5' && document.querySelectorAll('.album-cluster-choice').length===20");
+  assert.deepEqual(chrome.errors,[]);
+});
+
+
+test("real browser: Catalogue sections, analysis pagination and legacy Language bookmarks", {timeout:60000}, async t => {
+  const chrome=await browser(t);if(!chrome)return;
+  const data=fixtures();data.strictCsp=true;
+  data.analysisResults=Array.from({length:104},(_,i)=>({track_id:"analysis-"+i,title:"Soundtrack "+i,artist:"Composer",
+    status:i===2?"failed":"complete",error:i===2?"Temporary decoder failure":null,
+    analysis:{bpm:120+i/10,key:"D minor",genres:["orchestral"],contexts:["video_game"],
+      energy:.72,danceability:.43,moods:["relaxed"],instrumental:.98}}));
+  const origin=await fixtureServer(t,data);
+  await chrome.send("Emulation.setDeviceMetricsOverride",{width:1280,height:950,deviceScaleFactor:1,mobile:false});
+  await chrome.send("Page.navigate",{url:origin+"/libraries/admin/catalogue"});
+  await chrome.until("document.querySelector('#user')?.value==='admin' && !document.querySelector('#cataloguePanel').hidden");
+  assert.equal(await chrome.evaluate("document.querySelector('[data-tab=language]')"),null);
+  assert.equal(await chrome.evaluate("document.querySelector('#catalogueCachePanel').hidden"),true);
+  assert.equal(data.reads.some(url=>url.startsWith('/api/musicbrainz/approval-prefetch-status')),false,
+    "Search does not start hidden cache polling");
+  assert.deepEqual(await chrome.evaluate("Array.from(document.querySelectorAll('[data-catalogue-tab]')).map(x=>x.dataset.catalogueTab)"),
+    ["search","cache","language","audio-analysis"]);
+  await chrome.evaluate("document.querySelector('[data-catalogue-tab=audio-analysis]').click()");
+  await chrome.until("document.querySelectorAll('#audioAnalysisResults tr').length===50");
+  assert.equal(await chrome.evaluate("location.pathname"),"/libraries/admin/catalogue/audio-analysis");
+  assert.equal(await chrome.evaluate("document.querySelector('#catalogueSearchPanel').hidden"),true);
+  assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisEligible').textContent"),"104");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisComplete').textContent"),"103");
+  assert.match(await chrome.evaluate("document.querySelector('#audioAnalysisResults').textContent"),/Video game soundtrack/);
+  assert.match(await chrome.evaluate("document.querySelector('#audioAnalysisResults').textContent"),/98%/);
+  await chrome.evaluate("document.querySelector('#audioAnalysisNext').click()");
+  await chrome.until("document.querySelector('#audioAnalysisPage').textContent==='Page 2 of 3'");
+  assert.equal(await chrome.evaluate("new URLSearchParams(location.search).get('page')"),"2");
+  assert.match(await chrome.evaluate("document.querySelector('#audioAnalysisResults tr').textContent"),/Soundtrack 50/);
+  await chrome.evaluate("document.querySelector('#audioAnalysisStatusFilter').value='failed'; document.querySelector('#audioAnalysisStatusFilter').dispatchEvent(new Event('change'))");
+  await chrome.until("document.querySelectorAll('#audioAnalysisResults tr').length===1 && document.querySelector('#audioAnalysisPage').textContent==='Page 1 of 1'");
+  await chrome.evaluate("document.querySelector('#audioAnalysisResults tr button').click()");
+  await chrome.until("document.querySelector('#audioAnalysisStatus').textContent.includes('0 matching')");
+  assert.deepEqual(data.writes.find(row=>row.path==='/api/audio-analysis/retry').body,{user_id:"admin",track_id:"analysis-2"});
+  await chrome.evaluate("document.querySelector('[data-catalogue-tab=cache]').click()");
+  await chrome.until("location.pathname.endsWith('/catalogue/cache') && document.querySelector('#approvalCacheCompleted').textContent.includes('120')");
+  await chrome.evaluate("history.back()");
+  await chrome.until("location.pathname.endsWith('/catalogue/audio-analysis') && state.catalogueView==='audio-analysis' && !document.querySelector('#audioAnalysisPanel').hidden");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisStatusFilter').value"),"failed");
+  await chrome.send("Page.navigate",{url:origin+"/libraries/admin/language"});
+  await chrome.until("location.pathname==='/libraries/admin/catalogue/language' && !document.querySelector('#catalogueLanguagePanel').hidden");
+  assert.equal(await chrome.evaluate("state.tab"),"catalogue");
+  assert.equal(await chrome.evaluate("document.querySelector('[data-tab=catalogue]').getAttribute('aria-current')"),"page");
+  await chrome.evaluate("document.querySelector('[data-catalogue-tab=audio-analysis]').click()");
+  await chrome.until("document.querySelectorAll('#audioAnalysisResults tr').length===50");
+  await chrome.send("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
+  assert.equal(await chrome.evaluate("document.documentElement.scrollWidth <= innerWidth+1"),true,
+    "The analysis table scrolls inside its own region on a narrow screen");
+  await chrome.screenshot("catalogue-audio-analysis-mobile");
   assert.deepEqual(chrome.errors,[]);
 });

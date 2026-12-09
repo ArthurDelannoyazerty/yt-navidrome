@@ -7,6 +7,7 @@ window.LanguageUI = (() => {
   const stateUI = {user: null, serial: 0, busy: false, review: null,
     canary: null, batch: null, statusTimer: null, requestTimer: null,
     changes: emptyChanges()};
+  const visible = () => state.tab === "language" || (state.tab === "catalogue" && state.catalogueView === "language");
   const active = (user, serial) => user === state.user && user === stateUI.user &&
     serial === stateUI.serial;
   const params = user => "user_id=" + encodeURIComponent(user);
@@ -369,7 +370,7 @@ window.LanguageUI = (() => {
         "No files were changed by reviewing.");
     }
     renderActions();
-    if (!restore && state.tab === "language" && !stateUI.busy)
+    if (!restore && visible() && !stateUI.busy)
       await refreshNameStates(user, serial).catch(() => {});
   }
   async function enter() {
@@ -386,7 +387,7 @@ window.LanguageUI = (() => {
     }
     if (!stateUI.statusTimer) {
       stateUI.statusTimer = setInterval(() => {
-        if (state.tab === "language" && state.user === stateUI.user && !stateUI.busy) {
+        if (visible() && state.user === stateUI.user && !stateUI.busy) {
           refreshStatus(stateUI.user, stateUI.serial).catch(error =>
             text("languageApplyStatus", error.message, true));
         }
