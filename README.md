@@ -200,18 +200,40 @@ failures stop after `DOWNLOAD_MAX_ATTEMPTS` attempts (default `5`). Metadata
 deferrals and time spent waiting for a shared cooldown do not use that budget.
 See [Source controls and retry behavior](docs/source-controls.md).
 
-## Long Language scans behind reverse proxies
+## Language change review
 
-The Language tab starts its read-only 5,000-track metadata review with a short
-`POST /api/catalogue/language-review-start`, then polls
-`GET /api/catalogue/language-progress` for completion. The saved review is
-read with `GET /api/catalogue/language-review-state`. Bulk queue selection
-uses the equivalent `language-apply-start` / `language-apply-progress` pair.
-These avoid holding a Cloudflare-proxied request open long enough to return
-HTTP 524. The scan and queue run inside the importer process: they survive a
-browser tab closing, but **not** an importer restart. A failed/restarted scan
-can be started again safely; no tags are changed during review. Individual
-metadata edits are still separate queued jobs with their usual protections.
+**Catalogue → Language** scans the complete eligible approved library using
+current file tags and cached MusicBrainz names; it does not stop at 5,000 tracks
+or fetch online metadata during review. Results are saved and paginated. The
+default **Waiting (to select)** filter shows names awaiting a decision; the other
+filters are **Approved**, **Not approved**, **Processing**, and **Failed**.
+Failed means an approved change could not be processed, and can be retried.
+
+Approve or reject one name change at a time. An artist change applies to all
+exact matches of that name in the selected user's library, including album-artist
+and multivalue artist tags. An album change applies to all exact album-name matches;
+a title change affects only its individual track. Each approval writes only the
+selected name fields and their known canonical `ORIGINAL*` tags, preserving
+unrelated metadata, recording IDs, and file paths. The current UI has no
+three-track test, canary acknowledgement, or apply-all step.
+
+The API uses short requests so a long scan does not hold a reverse-proxied
+connection open:
+
+- `POST /api/catalogue/language-changes/refresh` with `user_id` starts a read-only
+  scan, or returns the active scan's state.
+- `GET /api/catalogue/language-changes` accepts `user_id`, `status`, `page`,
+  `page_size`, and `q`; it returns the saved page, counts, and scan progress.
+  Status values are `waiting` (default), `approved`, `not_approved`, `processing`,
+  and `failed`.
+- `POST /api/catalogue/language-changes/{change_id}/decision` accepts `user_id`,
+  the displayed `revision`, and an `action` of `approve`, `reject`, or `retry`.
+
+Saved decisions and queued work survive importer restarts. A scan continues when
+the browser closes; if the importer interrupts it, **Refresh** starts a new scan
+without changing tags. Older `/api/catalogue/language-review*`,
+`language-progress`, `language-apply*`, and `language-canary*` routes remain for
+legacy clients with their existing behavior; the new UI does not use them.
 
 ## Asset provenance and health
 
@@ -234,8 +256,8 @@ not silently delete or repair music.
 
 ## Interface and direct links
 
-The browser interface has ten sections, ordered by workflow: **Music**,
-**Approval**, **Album**, **Sources**, **Language**, **Catalogue**, **Graph**,
+The browser interface has nine sections, ordered by workflow: **Music**,
+**Approval**, **Album**, **Sources**, **Catalogue**, **Graph**,
 **Activity**, **Maintenance**, and **Help**. It is a small, framework-free JavaScript application served by
 FastAPI; all existing media queues, undo flows, provider imports and metadata
 controls remain server-owned.
@@ -267,16 +289,16 @@ Music, **identify each recording in Approval**, then **select its release-group
 edition in Album**. Approval may finish without an album assignment. Album can
 explicitly remap an approved recording ID after review and confirmation; this
 operation is reversible when the original file/tag backup is still valid. Use
-Language afterward only if display names need review. The Help tab documents
+**Catalogue → Language** afterward if display names need review. The Help tab documents
 the full process, missing tracks, cache states, source cleanup and recovery.
 
 **MusicBrainz English track titles:** Approval shows the native Recording title
 plus a verified English alternative when available. Both Approval and Language
 now resolve titles in the same order: English Recording alias, English track
 title on an official release containing the *same Recording MBID*, then an
-English pseudo-release, otherwise the canonical title. Approval is
-**display-only**; Language requires its read-only review and confirmation before
-changing any audio tags. It preserves the canonical name in `ORIGINALTITLE`
+English pseudo-release, otherwise the canonical title. The English alternative
+in Approval is **display-only**; Language requires approval of each title change
+before changing its audio tags. It preserves the canonical name in `ORIGINALTITLE`
 and keeps the selected Recording ID and `audio/<track-id>.opus` path fixed.
 Album edition selection does **not** change `TITLE`. English official
 tracklists are fetched sparingly in Approval (at most two editions per

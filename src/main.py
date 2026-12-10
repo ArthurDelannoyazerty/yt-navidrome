@@ -28,6 +28,7 @@ from catalogue_routes import install_catalogue_routes, cache_worker
 from review_routes import install_review_routes
 from artwork_routes import install_artwork_routes
 from audio_analysis_routes import install_audio_analysis_routes
+from language_review_routes import install_language_review_routes
 from providers import parse_source
 from store import SCHEMA_VERSION, Store
 from state_machines import MACHINES, SOURCE_INACTIVE, SERVICE
@@ -143,6 +144,7 @@ def create_app(store=None, start_workers=True):
             app.state.album_workspace.init()
             app.state.album_clusters.init()
             prefetch.init()
+            language_review.recover()
             pipeline.lifecycle = SERVICE.send(pipeline.lifecycle, "migrated")
             handler = EventHandler(store)
             logging.getLogger().addHandler(handler)
@@ -171,7 +173,8 @@ def create_app(store=None, start_workers=True):
                          asyncio.create_task(pipeline.schedule(), name="scheduler"),
                          asyncio.create_task(cache_worker(catalogue, pipeline.stopping), name="catalogue-worker"),
                          asyncio.create_task(prefetch.work(pipeline.stopping), name="approval-prefetch-worker"),
-                         asyncio.create_task(analysis.work(pipeline.stopping), name="audio-analysis-worker")]
+                         asyncio.create_task(analysis.work(pipeline.stopping), name="audio-analysis-worker"),
+                         asyncio.create_task(language_review.work(pipeline.stopping), name="language-review-worker")]
 
                 def report_task_failure(task):
                     if not task.cancelled() and task.exception():
@@ -192,9 +195,11 @@ def create_app(store=None, start_workers=True):
         finally:
             pipeline.lifecycle = SERVICE.send(pipeline.lifecycle, "stop")
             pipeline.stopping.set()
+            language_review.closing.set()
             for task in tasks + list(pipeline.children):
                 task.cancel()
             await asyncio.gather(*tasks, *list(pipeline.children), return_exceptions=True)
+            await language_review.close()
             if handler:
                 logging.getLogger().removeHandler(handler)
             if lock:
@@ -209,6 +214,7 @@ def create_app(store=None, start_workers=True):
     install_artwork_routes(app, store)
     catalogue, albums = install_catalogue_routes(app, store, pipeline)
     analysis = install_audio_analysis_routes(app, store, catalogue, pipeline)
+    language_review = install_language_review_routes(app, store, catalogue, albums)
     prefetch = ApprovalPrefetch(store, catalogue, app.state.musicbrainz_search)
     app.state.approval_prefetch = prefetch
     app.state.musicbrainz_search.prefetch = prefetch

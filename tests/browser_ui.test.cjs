@@ -243,6 +243,19 @@ async function fixtureServer(t, data) {
             if (["failed", "blocked"].includes(item.status) && (!payload.track_id || payload.track_id === item.track_id)) item.status = "queued";
           result = {queued:1};
         }
+        if (url.pathname === "/api/catalogue/language-changes/refresh") {
+          data.languageScan = {state:"complete", processed:5000, total:5000};
+          result = {state:"complete"};
+        }
+        if (/^\/api\/catalogue\/language-changes\/[^/]+\/decision$/.test(url.pathname)) {
+          const id = decodeURIComponent(parts[4]);
+          const change = (data.languageChanges || []).find(item => item.id === id);
+          if (change) {
+            change.status = payload.action === "reject" ? "not_approved" : "processing";
+            change.error = null;
+            result = {status:change.status, count:change.track_count};
+          }
+        }
         if (url.pathname === "/api/catalogue/language-review-start") {
           data.languageRunId = "review-background-run";
           data.languageStoredReview = {state:"ready", result:data.languagePreview};
@@ -366,6 +379,19 @@ async function fixtureServer(t, data) {
       }
       else if (url.pathname === "/api/catalogue/progress") result = data.catalogueProgress || {counts:{}, active:[]};
       else if (url.pathname === "/api/catalogue/graph") result = data.graph || {nodes:[], edges:[], owned_recording_count:0, truncated:false};
+      else if (url.pathname === "/api/catalogue/language-changes") {
+        const all = data.languageChanges || [], status = url.searchParams.get("status") || "waiting";
+        const q = (url.searchParams.get("q") || "").toLowerCase();
+        const rows = all.filter(item => item.status === status &&
+          (!q || (item.before + " " + item.after).toLowerCase().includes(q)));
+        const page_size = Number(url.searchParams.get("page_size") || 50);
+        const pages = Math.max(1, Math.ceil(rows.length / page_size));
+        const page = Math.min(pages, Number(url.searchParams.get("page") || 1));
+        const counts = {waiting:0, approved:0, not_approved:0, processing:0, failed:0};
+        for (const item of all) counts[item.status]++;
+        result = {items:rows.slice((page-1)*page_size,page*page_size), counts, total:rows.length,
+          page, pages, page_size, scan:data.languageScan || {state:"complete", processed:5000, total:5000}};
+      }
       else if (url.pathname === "/api/catalogue/language-preview") result = data.languagePreview || {
         eligible:0, skipped:{already_localized:0,manual_or_busy:0,invalid_or_missing:0}, sample:[]};
       else if (url.pathname === "/api/catalogue/language-progress") result = {
@@ -941,144 +967,74 @@ test("real browser: Catalogue split layout, local scope, result slider and Selec
 });
 
 
-test("real browser: Language review distinguishes changes and enables only a verified canary", {timeout: 60000}, async t => {
+test("real browser: Language reviews shared names one by one without a canary or bulk controls", {timeout:60000}, async t => {
   const chrome = await browser(t); if (!chrome) return;
   const data = fixtures();
-  data.languagePreview = {eligible:12, scanned:18, review_token:"e".repeat(32),
-    changes:{display_changes:3,original_updates:2,unchanged:5,unknown:2},
-    skipped:{already_localized:2,manual_or_busy:3,invalid_or_missing:1},
-    sample:[{id:"11111111-1111-4111-8111-111111111111",kind:"display_changes",
-      current_name:"西木康智 - 踊子プリムロゼのテーマ",
-      proposed_name:"Yasunori Nishiki - Primrose, the Dancer",
-      canonical_name:"西木康智 - 踊子プリムロゼのテーマ",
-      changes:["Title","Artist"],prediction:"Cache estimate"}]};
-  data.languageNameChanges = [
-    {id:"11111111-1111-4111-8111-111111111111",
-      current_name:"西木康智 - 踊子プリムロゼのテーマ",
-      proposed_name:"Yasunori Nishiki - Primrose, the Dancer",
-      before_label:"西木康智 - 踊子プリムロゼのテーマ",
-      after_label:"Yasunori Nishiki - Primrose, the Dancer", changed_field:"Title / artist"},
-    {id:"22222222-2222-4222-8222-222222222222",
-      current_name:"The Toxic Avenger - It Doesn't Matter",
-      proposed_name:"The Toxic Avenger - It Doesn’t Matter", useful:false,
-      before_label:"The Toxic Avenger - It Doesn't Matter",
-      after_label:"The Toxic Avenger - It Doesn’t Matter", changed_field:"Title / artist"},
-    {id:"33333333-3333-4333-8333-333333333333",
-      current_name:"LORN - Drawn Out Like an Ache",
-      proposed_name:"Lorn - Drawn Out Like an Ache", useful:false,
-      before_label:"LORN - Drawn Out Like an Ache",
-      after_label:"Lorn - Drawn Out Like an Ache", changed_field:"Title / artist"},
+  data.languageScan = {state:"idle"};
+  data.languageChanges = [
+    {id:"artist-one", kind:"artist", before:"西木康智", after:"Yasunori Nishiki", track_count:42, status:"waiting", revision:"v1"},
+    {id:"album-one", kind:"album", before:"原題", after:"English album", track_count:12, status:"waiting", revision:"v2"},
+    {id:"title-one", kind:"title", before:"踊子プリムロゼのテーマ", after:"Primrose, the Dancer", track_count:1, status:"waiting", revision:"v3"},
   ];
   const origin = await fixtureServer(t, data);
   await chrome.send("Emulation.setDeviceMetricsOverride", {width:1280,height:900,deviceScaleFactor:1,mobile:false});
-  await chrome.send("Page.navigate", {url: origin});
-  await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value === ''");
-  await chrome.evaluate("document.querySelector('#user').value='admin'; document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=language]').click()");
-  await chrome.until("document.querySelector('#languageReview') && !document.querySelector('#languageReview').disabled");
-  assert.equal(await chrome.evaluate("document.querySelector('#cataloguePanel #languageReview') !== null"), true,
-    "Language controls belong to the Catalogue panel");
-  await chrome.evaluate("document.querySelector('#languageReview').click()");
-  await chrome.until("document.querySelector('#languageCountNames').textContent==='3'");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageCountScanned').textContent"),"18");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageCountOriginals').textContent"),"2");
-  assert.match(await chrome.evaluate("document.querySelector('#languageReviewStatus').textContent"),/No audio or tags were modified/);
-  await chrome.until("document.querySelectorAll('#languageNameChangesList .language-change-row').length===1");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageSmartFilter').checked"),true,
-    "The one smart filter is checked by default");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesCount').textContent"),"(1 of 3)");
-  assert.match(await chrome.evaluate("document.querySelector('#languageNameChangesList').textContent"),/Primrose, the Dancer/);
-  assert.doesNotMatch(await chrome.evaluate("document.querySelector('#languageNameChangesList').textContent"),/It Doesn’t Matter/);
-  assert.ok(await chrome.evaluate("document.querySelector('#languageNameChangesList').clientHeight>0"));
-  assert.equal(await chrome.evaluate("getComputedStyle(document.querySelector('#languageNameChangesList')).overflowY"),"scroll");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageChangeAll').disabled"),true);
-  await chrome.until("!document.querySelector('#languageNameChangesList .language-change-row button').disabled");
-  await chrome.evaluate("document.querySelector('#languageNameChangesList .language-change-row button').click()");
-  await chrome.until("document.querySelector('#languageNameChangesList .language-change-row button').textContent==='Queued'");
-  const individual = data.writes.find(x=>x.path==="/api/catalogue/language-name-change");
-  assert.equal(individual.body.track_id,"11111111-1111-4111-8111-111111111111");
-  assert.equal(individual.body.review_token,"e".repeat(32));
-  assert.equal(individual.body.confirmed,true);
-  assert.equal(await chrome.evaluate("document.querySelector('#languageChangeAll').disabled"),true);
-  assert.match(await chrome.evaluate("document.querySelector('#languageScopeSummary').textContent"),/1 candidates/);
-  const previousScans = data.writes.filter(x=>x.path==="/api/catalogue/language-review-start").length;
-  await chrome.evaluate("document.querySelector('#languageSmartFilter').click()");
-  await chrome.until("document.querySelectorAll('#languageNameChangesList .language-change-row').length===3");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesCount').textContent"),"(3)");
-  assert.match(await chrome.evaluate("document.querySelector('#languageNameChangesList').textContent"),/It Doesn’t Matter/);
-  assert.match(await chrome.evaluate("document.querySelector('#languageScopeSummary').textContent"),/3 candidates/);
-  assert.equal(data.writes.filter(x=>x.path==="/api/catalogue/language-review-start").length,previousScans,
-    "Changing only the smart filter must not trigger a slow rescan");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageCanary').disabled"),false);
-  assert.equal(await chrome.evaluate("document.querySelector('#languageBulk').disabled"),true);
-  assert.equal(data.writes.filter(x=>x.path==="/api/catalogue/language-apply").length,0);
-  assert.ok(data.writes.some(x=>x.path==="/api/catalogue/language-review-start" &&
-    x.body.user_id==="admin"),"Language review must start in the background, not hold a long GET");
-  await chrome.evaluate("document.querySelector('#languageScope').value='names_and_originals'; document.querySelector('#languageScope').dispatchEvent(new Event('change'))");
-  assert.match(await chrome.evaluate("document.querySelector('#languageScopeSummary').textContent"),/5 candidates/);
-  await chrome.evaluate("document.querySelector('#languageRecheck').click()");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageCanary').disabled"),true,"Option change invalidates the review");
-  await chrome.evaluate("document.querySelector('#languageReview').click()");
-  await chrome.until("document.querySelector('#languageCountNames').textContent==='3'");
-  assert.ok(data.writes.some(x=>x.path==="/api/catalogue/language-review-start" &&
-    x.body.include_localized===true),"Recheck flag travels with the background scan");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageBulk').disabled"),true);
+  await chrome.send("Page.navigate", {url:origin + "/libraries/admin/catalogue/language"});
+  await chrome.until("document.querySelectorAll('#languageChangesList .language-change-row').length===3 && !document.querySelector('#languageRefresh').disabled");
+  assert.equal(await chrome.evaluate("document.querySelector('#cataloguePanel #languageStatusFilter') !== null"), true);
+  assert.equal(await chrome.evaluate("document.querySelector('#languageStatusFilter').value"), "waiting");
+  assert.match(await chrome.evaluate("document.querySelector('[data-change-id=artist-one]').textContent"), /Artist42 tracks.*西木康智.*Yasunori Nishiki/);
+  assert.match(await chrome.evaluate("document.querySelector('[data-change-id=album-one]').textContent"), /Album12 tracks/);
+  assert.match(await chrome.evaluate("document.querySelector('[data-change-id=title-one]').textContent"), /Title1 track/);
+  assert.equal(await chrome.evaluate("document.querySelectorAll('#catalogueLanguagePanel input[type=checkbox],#languageCanary,#languageBulk,#languageChangeAll,#languageScope,#languageVerify').length"), 0);
+  assert.equal(data.writes.filter(x => x.path.endsWith('/decision')).length, 0);
+  assert.ok(data.writes.some(x => x.path === "/api/catalogue/language-changes/refresh" && x.body.user_id === "admin"));
+  await chrome.evaluate("document.querySelector('[data-change-id=artist-one] [data-action=approve]').click()");
+  await chrome.until("document.querySelectorAll('#languageChangesList .language-change-row').length===2");
+  const approved = data.writes.find(x => x.path === "/api/catalogue/language-changes/artist-one/decision");
+  assert.deepEqual(approved.body, {user_id:"admin", revision:"v1", action:"approve"});
+  await chrome.evaluate("document.querySelector('[data-change-id=album-one] [data-action=reject]').click()");
+  await chrome.until("document.querySelectorAll('#languageChangesList .language-change-row').length===1");
+  assert.equal(await chrome.evaluate("document.querySelector('#languageChangesList .language-change-row').dataset.changeId"), "title-one");
+  await chrome.evaluate("document.querySelector('#languageStatusFilter').value='not_approved'; document.querySelector('#languageStatusFilter').dispatchEvent(new Event('change'))");
+  await chrome.until("document.querySelector('[data-change-id=album-one]')");
+  assert.match(await chrome.evaluate("document.querySelector('#languageChangesList').textContent"), /Not approved/);
+  assert.equal(await chrome.evaluate("new URL(location.href).searchParams.get('status')"), "not_approved");
   await chrome.send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:true});
-  assert.equal(await chrome.evaluate("document.documentElement.scrollWidth<=innerWidth+1"),true);
-  assert.deepEqual(chrome.errors,[]);
+  assert.equal(await chrome.evaluate("document.documentElement.scrollWidth<=innerWidth+1"), true);
+  assert.equal(await chrome.evaluate("document.querySelector('.language-change-row').getBoundingClientRect().right<=innerWidth+1"), true);
+  assert.deepEqual(chrome.errors, []);
 });
 
 
-test("real browser: full Language list scrolls and Change all queues only reviewed names", {timeout:60000}, async t => {
+test("real browser: Language pagination and filters survive browser Back without loading the whole list", {timeout:60000}, async t => {
   const chrome = await browser(t); if (!chrome) return;
   const data = fixtures();
-  data.languagePreview = {eligible:102, scanned:105, review_token:"f".repeat(32),
-    changes:{display_changes:86,original_updates:16,unchanged:0,unknown:0},
-    skipped:{already_localized:3,manual_or_busy:0,invalid_or_missing:0}, sample:[]};
-  data.languageNameChanges = Array.from({length:86},(_,i)=>({
-    id:"name-" + String(i).padStart(6,"0"),
-    current_name:"Artist " + i + " - Old title",
-    proposed_name:"Artist " + i + " - English title",
-    before_label:"Artist " + i + " - Old title",
-    after_label:"Artist " + i + " - English title",
-    changed_field:"Title / artist",
-  }));
-  data.languageCanary = {state:"ready",verified:true,scope:"names",include_localized:false,
-    smart_only:true,track_count:3,review_tested:3,pending:0,failed:0};
+  data.languageChanges = Array.from({length:104}, (_, i) => ({id:"title-"+i, kind:"title",
+    before:"Original title "+i, after:"English title "+i, track_count:1, status:"waiting", revision:"v"+i}));
   const origin = await fixtureServer(t, data);
-  await chrome.send("Emulation.setDeviceMetricsOverride",
-    {width:1200,height:900,deviceScaleFactor:1,mobile:false});
-  await chrome.send("Page.navigate",{url:origin});
-  await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value === ''");
-  await chrome.evaluate("document.querySelector('#user').value='admin'; document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=language]').click()");
-  await chrome.until("!document.querySelector('#languageReview').disabled");
-  await chrome.evaluate("document.querySelector('#languageReview').click()");
-  await chrome.until("document.querySelectorAll('#languageNameChangesList .language-change-row').length===80");
-  const scroller=await chrome.evaluate("(() => { const el=document.querySelector('#languageNameChangesList'); return {overflowY:getComputedStyle(el).overflowY,height:el.clientHeight,scrollHeight:el.scrollHeight,count:el.querySelectorAll('.language-change-row').length}; })()");
-  assert.equal(scroller.overflowY,"scroll");
-  assert.ok(scroller.height>=350 && scroller.height<=410);
-  assert.ok(scroller.scrollHeight>scroller.height);
-  assert.equal(scroller.count,80,"First page stays bounded");
-  await chrome.evaluate("(() => { const el=document.querySelector('#languageNameChangesList'); el.scrollTop=el.scrollHeight; el.dispatchEvent(new Event('scroll')); })()");
-  await chrome.until("document.querySelectorAll('#languageNameChangesList .language-change-row').length===86");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesCount').textContent"),"(86 of 86)");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageChangeAll').disabled"),false,
-    "A verified visible-names canary enables Change all");
-  await chrome.evaluate("document.querySelector('#languageSmartFilter').click()");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageChangeAll').disabled"),true,
-    "Switching smart filter cannot reuse the verified smart-only canary");
-  await chrome.evaluate("document.querySelector('#languageSmartFilter').click()");
-  await chrome.until("!document.querySelector('#languageChangeAll').disabled");
-  await chrome.evaluate("document.querySelector('#languageChangeAll').click()");
-  await chrome.until("document.querySelector('#languageNameChangesStatus').textContent.includes('queued')");
-  const bulk=data.writes.find(x=>x.path==="/api/catalogue/language-apply-start");
-  assert.equal(bulk.body.limit,5000);
-  assert.equal(bulk.body.scope,"names","Original-tag-only updates must not join Change all");
-  assert.equal(bulk.body.smart_only,true,"Change all must enforce the checked filter server-side");
-  assert.equal(bulk.body.review_token,"f".repeat(32));
-  assert.equal(bulk.body.confirmed,true);
-  assert.deepEqual(chrome.errors,[]);
+  await chrome.send("Page.navigate", {url:origin + "/libraries/admin/catalogue/language"});
+  await chrome.until("document.querySelectorAll('#languageChangesList .language-change-row').length===50 && !document.querySelector('#languageNext').disabled");
+  assert.equal(await chrome.evaluate("document.querySelector('#languagePage').textContent"), "Page 1 of 3");
+  await chrome.evaluate("document.querySelector('#languageNext').click()");
+  await chrome.until("document.querySelector('#languagePage').textContent==='Page 2 of 3' && !document.querySelector('#languageNext').disabled");
+  assert.equal(await chrome.evaluate("document.querySelector('#languageChangesList .language-change-row').dataset.changeId"), "title-50");
+  assert.equal(await chrome.evaluate("document.querySelectorAll('#languageChangesList .language-change-row').length"), 50);
+  await chrome.evaluate("document.querySelector('#languageNext').click()");
+  await chrome.until("document.querySelector('#languagePage').textContent==='Page 3 of 3' && document.querySelectorAll('#languageChangesList .language-change-row').length===4");
+  assert.equal(await chrome.evaluate("new URL(location.href).searchParams.get('page')"), "3");
+  await chrome.evaluate("document.querySelector('#languagePageSize').value='25'; document.querySelector('#languagePageSize').dispatchEvent(new Event('change'))");
+  await chrome.until("document.querySelector('#languagePage').textContent==='Page 1 of 5' && document.querySelectorAll('#languageChangesList .language-change-row').length===25");
+  assert.equal(await chrome.evaluate("new URL(location.href).searchParams.get('page_size')"), "25");
+  await chrome.evaluate("document.querySelector('#languageQuery').value='English title 103'; document.querySelector('#languageFilterForm').requestSubmit()");
+  await chrome.until("document.querySelectorAll('#languageChangesList .language-change-row').length===1 && document.querySelector('[data-change-id=title-103]')");
+  await chrome.evaluate("history.back()");
+  await chrome.until("document.querySelector('#languageQuery').value==='' && document.querySelectorAll('#languageChangesList .language-change-row').length===25");
+  assert.equal(await chrome.evaluate("document.querySelector('#languagePageSize').value"), "25");
+  assert.ok(data.reads.some(path => path.startsWith('/api/catalogue/language-changes?') && new URL(path, origin).searchParams.get('page') === '3'));
+  await chrome.send("Page.navigate", {url:origin + "/libraries/admin/catalogue/language?page=99"});
+  await chrome.until("document.querySelector('#languagePage').textContent==='Page 3 of 3' && new URL(location.href).searchParams.get('page')==='3'");
+  assert.equal(data.writes.length, 0, "Paging/searching an existing review never starts tagging or a rescan");
+  assert.deepEqual(chrome.errors, []);
 });
 
 
@@ -1119,35 +1075,31 @@ test("real browser: Approval shows native characters and English aliases in both
 });
 
 
-test("real browser: completed Language row uses light-red Reverse and queues exact restoration", {timeout:60000},async t=>{
-  const chrome=await browser(t); if (!chrome) return;
-  const data=fixtures();
-  const id="11111111-1111-4111-8111-111111111111", token="f".repeat(32);
-  data.languageStoredReview={state:"ready",result:{
-    review_token:token,scanned:1,eligible:1,
-    changes:{display_changes:1,original_updates:0,unchanged:0,unknown:0},
-    skipped:{already_localized:0,manual_or_busy:0,invalid_or_missing:0},
-  }};
-  data.languageNameChanges=[{id, current_name:"Artist - Japanese",
-    proposed_name:"Artist - English",before_label:"Artist - Japanese",
-    after_label:"Artist - English",changed_field:"Title / artist"}];
-  data.languageJobStates={[id]:"REVERSIBLE"};
-  const origin=await fixtureServer(t,data);
-  await chrome.send("Page.navigate",{url:origin});
-  await chrome.until("document.querySelector('#user option[value=admin]') && document.querySelector('#user').value === ''");
-  await chrome.evaluate("document.querySelector('#user').value='admin';document.querySelector('#user').dispatchEvent(new Event('change'))");
-  await chrome.evaluate("document.querySelector('[data-tab=catalogue]').click(); document.querySelector('[data-catalogue-tab=language]').click()");
-  await chrome.until("document.querySelector('#languageNameChangesList .language-reverse-button')");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesList .language-reverse-button').textContent"),"Reverse");
-  assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesList .language-reverse-button').disabled"),false);
-  assert.equal(await chrome.evaluate("getComputedStyle(document.querySelector('#languageNameChangesList .language-reverse-button')).backgroundColor"),"rgb(251, 235, 234)");
-  await chrome.evaluate("document.querySelector('#languageNameChangesList .language-reverse-button').click()");
-  await chrome.until("document.querySelector('#languageNameChangesList .language-change-row button').textContent==='Reversing'");
-  const written=data.writes.find(x=>x.path==="/api/catalogue/language-reverse");
-  assert.ok(written);
-  assert.deepEqual(written.body,{user_id:"admin",track_id:id,review_token:token,confirmed:true});
-  assert.equal(await chrome.evaluate("document.querySelector('#languageNameChangesList .language-change-row button').disabled"),true);
-  assert.deepEqual(chrome.errors,[]);
+test("real browser: Language keeps rejected decisions separate from failed processing and retries one change", {timeout:60000}, async t => {
+  const chrome = await browser(t); if (!chrome) return;
+  const data = fixtures();
+  data.languageChanges = [
+    {id:"failed-one", kind:"album", before:"原題", after:"Album", track_count:7, status:"failed", error:"Audio file is unavailable", revision:"v1"},
+    {id:"rejected-one", kind:"title", before:"曲", after:"Song", track_count:1, status:"not_approved", revision:"v2"},
+    {id:"approved-one", kind:"artist", before:"作者", after:"Artist", track_count:15, status:"approved", revision:"v3"},
+  ];
+  const origin = await fixtureServer(t, data);
+  await chrome.send("Page.navigate", {url:origin + "/libraries/admin/catalogue/language?status=failed"});
+  await chrome.until("document.querySelector('[data-change-id=failed-one] [data-action=retry]')");
+  assert.equal(await chrome.evaluate("document.querySelectorAll('#languageChangesList .language-change-row').length"), 1);
+  assert.match(await chrome.evaluate("document.querySelector('#languageChangesList').textContent"), /Audio file is unavailable/);
+  assert.equal(await chrome.evaluate("document.querySelectorAll('#languageChangesList button').length"), 1);
+  await chrome.evaluate("document.querySelector('[data-action=retry]').click()");
+  await chrome.until("document.querySelector('#languageChangesList .language-empty')");
+  assert.deepEqual(data.writes.find(x => x.path.endsWith('/failed-one/decision')).body,
+    {user_id:"admin", revision:"v1", action:"retry"});
+  await chrome.evaluate("document.querySelector('#languageStatusFilter').value='not_approved'; document.querySelector('#languageStatusFilter').dispatchEvent(new Event('change'))");
+  await chrome.until("document.querySelector('[data-change-id=rejected-one] [data-action=approve]')");
+  assert.equal(await chrome.evaluate("document.querySelector('#languageChangesList [data-action=retry]')===null"), true);
+  await chrome.evaluate("document.querySelector('#languageStatusFilter').value='approved'; document.querySelector('#languageStatusFilter').dispatchEvent(new Event('change'))");
+  await chrome.until("document.querySelector('[data-change-id=approved-one]')");
+  assert.equal(await chrome.evaluate("document.querySelectorAll('#languageChangesList button').length"), 0);
+  assert.deepEqual(chrome.errors, []);
 });
 
 
@@ -1912,6 +1864,8 @@ test("real browser: Catalogue sections, analysis pagination and legacy Language 
   assert.equal(await chrome.evaluate("location.pathname"),"/libraries/admin/catalogue/audio-analysis");
   assert.equal(await chrome.evaluate("document.querySelector('#catalogueSearchPanel').hidden"),true);
   assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisEligible').textContent"),"104");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisEngine').hidden"),true);
+  assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisEngine').textContent"),"");
   assert.equal(await chrome.evaluate("document.querySelector('#audioAnalysisComplete').textContent"),"103");
   assert.match(await chrome.evaluate("document.querySelector('#audioAnalysisResults').textContent"),/Video game soundtrack/);
   assert.match(await chrome.evaluate("document.querySelector('#audioAnalysisResults').textContent"),/98%/);

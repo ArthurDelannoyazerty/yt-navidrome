@@ -20,6 +20,7 @@ window.CatalogueTabs = (() => {
   }
   function leave() {
     window.CatalogueUI?.leave();
+    window.LanguageUI?.leave();
     window.AudioAnalysisUI?.leave();
   }
   function reset() {
@@ -38,13 +39,15 @@ window.CatalogueTabs = (() => {
     if (!sections.has(section)) return;
     if (section !== state.catalogueView) leave();
     show(section);
-    if (!noHistory) routeWrite(pageRoute("catalogue", {section}));
+    if (!noHistory) routeWrite(section === "language" && window.LanguageUI
+      ? window.LanguageUI.route() : pageRoute("catalogue", {section}));
     if (!skipEnter) await enter();
   }
   async function openRoute(route) {
     const section = route.section || "search";
     await select(section, {noHistory: true, skipEnter: true});
     if (section === "search") await window.CatalogueUI?.openRoute(route);
+    else if (section === "language") await window.LanguageUI?.openRoute(route);
     else if (section === "audio-analysis") await window.AudioAnalysisUI?.openRoute(route);
     else await enter();
   }

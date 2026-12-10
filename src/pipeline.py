@@ -899,6 +899,10 @@ class Pipeline:
         self.store.job_checkpoint(job["id"])
         payload = json.loads(job["payload"])
         mode = payload.get("mode", "ingest")
+        if mode == "language_change":
+            from language_review_publish import process
+            await process(self, job)
+            return
         if mode == "audio_analysis":
             from audio_analysis_publish import process
             await process(self, job)
