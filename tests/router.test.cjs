@@ -111,3 +111,14 @@ test("old Language bookmarks canonicalize into the Catalogue Language section",(
   assert.equal(Router.parse("/libraries/admin/catalogue/cache/nested"),null);
   assert.equal(Router.parse("/libraries/admin/catalogue/audio-analysis/other"),null);
 });
+
+
+test("Language review links retain status, query, page and page size",()=>{
+  const route={user,tab:"catalogue",section:"language",status:"failed",q:"原題 OST",page:4,pageSize:25};
+  const url=new URL(Router.build(route),"https://example.test");
+  assert.deepEqual(Router.parse(url.pathname,url.search),route);
+  assert.deepEqual(Router.parse("/libraries/admin/language",url.search),route);
+  assert.equal(Router.build({...route,status:"waiting",q:"",page:1,pageSize:50}),"/libraries/admin/catalogue/language");
+  assert.equal(Router.parse(url.pathname,"?page=-10&page_size=999").page,1);
+  assert.equal(Router.parse(url.pathname,"?page=-10&page_size=999").pageSize,50);
+});

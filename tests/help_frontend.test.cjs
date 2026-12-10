@@ -154,7 +154,7 @@ test("Help covers the recording-first workflow, safe album overrides and recover
     approval:["First metadata step","Approve without an album","does not invent an album","Original source metadata"],
     album:["Second metadata step","Select all","different","Validate Album","Undo","locked","duplicate"],
     sources:["Spotify","Archive versus permanent removal","cannot be undone","monitoring"],
-    language:["Optional finishing step","three tracks","Navidrome","Reverse"],
+    language:["one change at a time","all tracks with that current name","one track","Not approved","Failed","Retry"],
     catalogue:["Background cache activity","Album family cache","Automatic indexing"],
     graph:["shareable URL","never changes local files"],
     activity:["Follow latest","failure","retry"],

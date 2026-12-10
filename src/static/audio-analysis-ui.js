@@ -47,6 +47,7 @@ window.AudioAnalysisUI = (() => {
     byId("audioAnalysisStatusFilter").value = "all";
     byId("audioAnalysisPageSize").value = "50";
     byId("audioAnalysisEngine").textContent = "Checking the analysis engine…";
+    byId("audioAnalysisEngine").hidden = false;
     byId("audioAnalysisProgress").value = 0;
     byId("audioAnalysisProgressText").textContent = "";
     for (const id of ["Eligible", "Complete", "Queued", "Running", "Failed"])
@@ -65,11 +66,11 @@ window.AudioAnalysisUI = (() => {
     const engine = data.engine || {}, counts = data.counts || {};
     ui.counts = counts;
     ui.engineBlocked = String(engine.status || "").toLowerCase() === "blocked";
-    let label = !data.enabled ? "Automatic analysis is disabled."
-      : engine.available ? "Automatic analysis is enabled." : "Analysis is waiting for its engine.";
-    if (engine.message) label += " " + engine.message;
-    if (engine.version) label += " · " + engine.version;
+    const healthy = data.enabled && engine.available && !ui.engineBlocked;
+    const label = !data.enabled ? "Automatic analysis is disabled."
+      : healthy ? "" : engine.message || "Analysis is waiting for its engine.";
     byId("audioAnalysisEngine").textContent = label;
+    byId("audioAnalysisEngine").hidden = Boolean(healthy);
     byId("audioAnalysisEngine").className = data.enabled && !engine.available ? "hint analysis-engine-waiting" : "hint";
     for (const [id, value] of Object.entries({Eligible: counts.eligible, Complete: counts.complete,
       Queued: counts.queued, Running: counts.running,
@@ -79,7 +80,7 @@ window.AudioAnalysisUI = (() => {
     byId("audioAnalysisProgress").max = Math.max(1, eligible);
     byId("audioAnalysisProgress").value = Math.min(complete, eligible);
     byId("audioAnalysisProgressText").textContent = eligible
-      ? number(complete) + " / " + number(eligible) + " eligible tracks complete. New approvals join automatically."
+      ? number(complete) + " / " + number(eligible) + " eligible tracks complete."
       : "No approved recordings are ready for analysis in this library yet.";
   }
   function renderMood(value) {

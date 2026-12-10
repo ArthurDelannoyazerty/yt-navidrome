@@ -43,6 +43,9 @@ test("analysis renders known zero scores and leaves unavailable features blank",
   assert.equal(rows[1].children[6].textContent,"—");
   assert.equal(b.get("audioAnalysisProgress").max,100);
   assert.equal(b.get("audioAnalysisProgress").value,1);
+  assert.equal(b.get("audioAnalysisEngine").hidden,true);
+  assert.equal(b.get("audioAnalysisEngine").textContent,"");
+  assert.doesNotMatch(b.get("audioAnalysisProgressText").textContent,/New approvals join/);
   assert.equal([...b.timers.values()][0].delay,5000);
   b.ui.leave(); assert.equal(b.timers.size,0);
 });
@@ -111,8 +114,7 @@ test("retry is user scoped, double-click safe, and does not submit edited featur
 test("automatic analysis controls have no manual feature or star-rating editor",()=>{
   const html=readFileSync(require.resolve("../src/static/index.html"),"utf8");
   const section=html.slice(html.indexOf('id="audioAnalysisPanel"'),html.indexOf('id="albumPanel"'));
-  assert.match(section,/No extra approval is needed/);
-  assert.match(section,/Your star ratings are unchanged/);
+  assert.doesNotMatch(section,/Approved recordings are enriched|No extra approval is needed|BPM and key describe|These results are written|Your star ratings are unchanged/);
   for(const name of ["bpm","genre","key","energy","danceability","mood","instrumental","rating"])
     assert.doesNotMatch(section,new RegExp('<(?:input|select)[^>]+(?:id|name)="'+name,'i'));
 });
@@ -126,5 +128,6 @@ test("blocked engine setup can be retried before individual track failures exist
   assert.equal(b.get("audioAnalysisRetry").disabled,false);
   assert.equal(b.get("audioAnalysisRetry").textContent,"Retry analysis setup");
   assert.match(b.get("audioAnalysisEngine").textContent,/Model download needs retry/);
+  assert.equal(b.get("audioAnalysisEngine").hidden,false);
   b.ui.leave();
 });

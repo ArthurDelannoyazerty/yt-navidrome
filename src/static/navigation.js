@@ -46,8 +46,9 @@ async function restoreBrowserRoute(route) {
     await window.MetadataUI?.openRoute(route);
   } else if (route.tab === "catalogue") {
     await window.CatalogueTabs?.openRoute(route);
-    if (window.location.pathname.endsWith("/language") && route.section === "language")
-      Router?.write(route, {replace:true});
+    if (route.section === "language" && window.location.pathname.replace(/\/$/, "") ===
+        "/libraries/" + encodeURIComponent(route.user) + "/language")
+      Router?.write(window.LanguageUI?.route() || route, {replace:true});
   } else if (route.tab === "graph") {
     await window.GraphUI?.openRoute(route);
   } else if (route.tab === "sources") {

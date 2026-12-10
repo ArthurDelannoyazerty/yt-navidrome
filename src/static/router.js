@@ -37,7 +37,7 @@
     const result = {user, tab};
     if (tab === "language") {
       if (rest.length) return null;
-      return {user, tab: "catalogue", section: "language"};
+      return parse("/libraries/" + safe(user) + "/catalogue/language", search);
     }
     if (tab === "music") {
       if (rest.length === 1 && rest[0] === "ignored") result.ignored = true;
@@ -54,10 +54,12 @@
     } else if (tab === "catalogue") {
       if (rest.length === 1 && ["cache", "language", "audio-analysis"].includes(rest[0])) {
         result.section = rest[0];
-        if (result.section === "audio-analysis") {
+        if (["audio-analysis", "language"].includes(result.section)) {
           if (query.has("q")) result.q = stringParam(query, "q", 200);
           if (query.has("status")) result.status = stringParam(query, "status", 40);
           if (query.has("page")) result.page = integer(query.get("page"), 1, 100000);
+          if (result.section === "language" && query.has("page_size"))
+            result.pageSize = [25, 50, 100].includes(Number(query.get("page_size"))) ? Number(query.get("page_size")) : 50;
         }
         return result;
       }
@@ -112,10 +114,13 @@
     } else if (route.tab === "catalogue") {
       if (["cache", "language", "audio-analysis"].includes(route.section)) {
         suffix = "/" + route.section;
-        if (route.section === "audio-analysis") {
+        if (["audio-analysis", "language"].includes(route.section)) {
           add("q", route.q, 200);
-          add("status", route.status && route.status !== "all" ? route.status : "", 40);
+          const defaultStatus = route.section === "language" ? "waiting" : "all";
+          add("status", route.status && route.status !== defaultStatus ? route.status : "", 40);
           if (route.page > 1) query.set("page", String(integer(route.page, 1, 100000)));
+          if (route.section === "language" && [25, 100].includes(route.pageSize))
+            query.set("page_size", String(route.pageSize));
         }
         return base + suffix + (query.toString() ? "?" + query.toString() : "");
       }
