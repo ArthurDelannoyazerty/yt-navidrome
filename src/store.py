@@ -1162,7 +1162,7 @@ class Store:
                 result.append(row)
         return result
 
-    def claim(self, *, skip_tracks: bool = False):
+    def claim(self, *, skip_tracks: bool = False, ready_artwork=None):
         """Claim due work; leave *previously identified-stage* tracks on hold.
 
         New ingestion downloads can continue and preserve staged candidates
@@ -1173,6 +1173,15 @@ class Store:
             con.execute("BEGIN IMMEDIATE")
             query = ("SELECT * FROM jobs WHERE state='PENDING' AND cancel_requested=0 "
                      "AND not_before<=?")
+            args = [time.time()]
+            if ready_artwork is not None:
+                # The durable bulk jobs stay pending until their cache-only
+                # preparation has completed; interactive jobs remain runnable.
+                marks = ",".join("?" for _ in ready_artwork) or "NULL"
+                query += (" AND (COALESCE(json_extract(payload,'$.mode'),'')!='artwork' "
+                          "OR COALESCE(json_extract(payload,'$.repair_shared'),0)!=1 "
+                          f"OR id IN ({marks}))")
+                args.extend(ready_artwork)
             if skip_tracks:
                 # Do not block fresh downloads or already-started commits:
                 # only metadata retries that have reached identification wait.
@@ -1183,8 +1192,12 @@ class Store:
                       "WHEN json_extract(payload,'$.mode')='language_change' THEN 3 "
                       "WHEN json_extract(payload,'$.mode')='artwork' AND json_extract(payload,'$.repair_shared')=1 THEN 4 "
                       "WHEN json_extract(payload,'$.mode')='audio_analysis' THEN 4 "
-                      "ELSE 2 END,id LIMIT 1")
-            row = con.execute(query, (time.time(),)).fetchone()
+                      "ELSE 2 END,"
+                      "CASE WHEN json_extract(payload,'$.mode')='artwork' "
+                      "AND json_extract(payload,'$.repair_shared')=1 THEN "
+                      "(SELECT COALESCE(NULLIF(t.release_id,''),t.id) FROM tracks t "
+                      "WHERE t.id=jobs.target AND t.user_id=jobs.user_id) ELSE '' END,id LIMIT 1")
+            row = con.execute(query, args).fetchone()
             if not row:
                 return None
             con.execute("UPDATE jobs SET state=?,error=NULL WHERE id=?", (JOB.send(row["state"], "claim"), row["id"]))

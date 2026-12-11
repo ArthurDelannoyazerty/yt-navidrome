@@ -4,11 +4,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 import uuid
 from pathlib import Path
 
-from artwork import Artwork, FRAMINGS
+from artwork import Artwork, FRAMINGS, write_front_cover
 from common import atomic_copy, atomic_json, sha256_file, utcnow
 from source_metadata import correction_revision
 from state_machines import SwapPhase, swap_phase, RECEIPT, receipt_state
@@ -58,15 +59,84 @@ def queue(store, track_id, user, reviewed_revision, *, selection=None, framing="
     return {"message": "Artwork update queued. Audio and music metadata are retained."}
 
 
+def stage_repair(path, staged, expected, image):
+    """One local staging copy; never rewrite or hash a no-op file."""
+    shutil.copy2(path, staged)
+    before = sha256_file(staged)
+    if before != expected:
+        raise ValueError("Audio changed externally; verify it before changing artwork")
+    write_front_cover(staged, image)
+    with staged.open("rb") as stream:
+        os.fsync(stream.fileno())
+    return before, sha256_file(staged)
+
+
+def commit_result(store, track, asset, payload, manifest, stat, refreshed=None):
+    """Commit a receipt and restore the previous track state, even for no-ops."""
+    with store.db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        latest = con.execute("SELECT * FROM tracks WHERE id=? AND user_id=?",
+                             (track["id"], track["user_id"])).fetchone()
+        current = con.execute("SELECT * FROM assets WHERE id=? AND state='CURRENT'", (asset["id"],)).fetchone()
+        if (not latest or latest["current_asset_id"] != asset["id"] or not current
+                or current["sha256"] not in {manifest["before"], manifest["after"]}):
+            raise ValueError("Audio changed before committing artwork")
+        changed = manifest["before"] != manifest["after"]
+        if changed:
+            con.execute("UPDATE assets SET sha256=?,size_bytes=?,mtime_ns=? WHERE id=? AND state='CURRENT'",
+                        (manifest["after"], stat.st_size, stat.st_mtime_ns, asset["id"]))
+            # Audio-analysis features and written tags are unchanged. Rebase
+            # only analysis rows that already matched this exact old revision.
+            from audio_analysis import revision as analysis_revision
+            old = {**dict(latest), "asset_sha": manifest["before"]}
+            new = {**old, "asset_sha": manifest["after"]}
+            con.execute("""UPDATE audio_analysis_tracks SET revision=?,source_sha=?
+                WHERE track_id=? AND user_id=? AND revision=? AND source_sha=?
+                AND state NOT IN ('running','publishing')""",
+                (analysis_revision(new), manifest["after"], track["id"], track["user_id"],
+                 analysis_revision(old), manifest["before"]))
+        result = manifest["artwork"]
+        previous = con.execute("SELECT mode,candidate_id,framing FROM artwork_preferences WHERE track_id=? AND user_id=?",
+                               (track["id"], track["user_id"])).fetchone()
+        wanted = tuple(result.get(k) for k in ("mode", "candidate_id", "framing"))
+        # No-op/unresolved jobs must not manufacture a new preference or
+        # invalidate the gallery revision just to record a check.
+        if not result.get("unresolved") and (previous is None or tuple(previous) != wanted):
+            Artwork.record(con, track, result)
+        con.execute("UPDATE tracks SET beets_id=COALESCE(?,beets_id),operation_state=?,operation_kind=?,operation_error=?,updated_at=? WHERE id=?",
+                    ((refreshed or {}).get("beets_id"), payload["previous_state"], payload["previous_kind"], payload["previous_error"], utcnow(), track["id"]))
+        store._record_receipt_locked(con, payload["operation"], track["user_id"], track["id"], track["id"], "artwork",
+            {"kind": "ARTWORK", "target_id": track["id"], "previous_state": payload["previous_state"],
+             "previous_kind": payload["previous_kind"], "previous_error": payload["previous_error"],
+             "artwork_status": "unresolved" if result.get("unresolved") else "updated" if changed else "unchanged"},
+            finalized=True)
+
+
+def report_result(pipeline, job, manifest):
+    result = manifest["artwork"]
+    for warning in result.get("warnings", []):
+        pipeline.report(job)("WARNING", warning)
+    if result.get("unresolved"):
+        return  # The warning already describes the outcome, not a file update.
+    if manifest["before"] == manifest["after"]:
+        pipeline.report(job)("INFO", "Artwork already correct or retained; audio file unchanged")
+    else:
+        pipeline.report(job)("INFO", "Per-track artwork updated; encoded audio and pending review retained")
+
+
 async def process(pipeline, job):
+    from audio_analysis_publish import finish_file_mutation
+    from artwork_bulk import file_signature, owned_path, track_identity, prepare_job
+    from runtime import DeferredOperation
+
     store = pipeline.store
     payload = json.loads(job["payload"])
     operation = payload["operation"]
+    repair = bool(payload.get("repair_shared"))
     track = store.owned("tracks", job["target"], job["user_id"])
     directory = store.path.parent / "staging" / ("artwork-" + track["id"] + "-" + operation)
     completed = store.operation_receipt(operation)
     if completed and receipt_state(completed) == "FINALIZED":
-        # A crash after the receipt but before finish_job can leave QUEUED/RUNNING.
         previous = completed["result"]
         store.update("tracks", track["id"], operation_state=previous["previous_state"],
                      operation_kind=previous.get("previous_kind"), operation_error=previous.get("previous_error"))
@@ -75,59 +145,87 @@ async def process(pipeline, job):
     asset = store.current_asset(track["id"])
     if not asset or asset["id"] != payload["asset_id"]:
         raise ValueError("Current audio changed; reopen its artwork")
-    from common import LIBRARY
-    path = Path(asset["path"]).resolve()
-    if not path.is_relative_to((LIBRARY / track["user_id"]).resolve()) or not path.is_file():
-        raise ValueError("Audio is missing or outside this library")
-    directory.mkdir(parents=True, exist_ok=True)
+    path = owned_path(track, asset)
     manifest_path = directory / "image-plan.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
         if manifest["asset_id"] != asset["id"] or manifest["path"] != str(path):
             raise ValueError("Current audio changed while artwork was pending")
+    elif repair:
+        preparation = getattr(pipeline, "artwork_preparation", None)
+        prepared = (await preparation.take(job) if preparation is not None
+                    else await finish_file_mutation(prepare_job, store, job))
+        if prepared is None:
+            raise ValueError("Artwork preparation is missing its publication journal")
+        if (track_identity(track, asset, Artwork(store).preference(track)) != prepared["identity"]
+                or file_signature(path) != prepared["signature"]):
+            raise ValueError("Audio or artwork selection changed while repair was prepared")
+        result = prepared["artwork"]
+        if prepared["image"] is None:
+            # Nothing to publish. Do not copy, hash, save, change mtime,
+            # start Beets or trigger a Navidrome scan for this file.
+            pipeline.checkpoint(job, "applying")
+            if file_signature(path) != prepared["signature"]:
+                raise ValueError("Audio changed before artwork verification completed")
+            manifest = {"asset_id": asset["id"], "path": str(path), "before": asset["sha256"],
+                        "after": asset["sha256"], "artwork": result}
+            commit_result(store, track, asset, payload, manifest, path.stat())
+            report_result(pipeline, job, manifest)
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        staged = directory / "image.opus"
+        before, after = await finish_file_mutation(stage_repair, path, staged,
+                                                   asset["sha256"], prepared["image"])
+        manifest = {"asset_id": asset["id"], "path": str(path), "before": before,
+                    "after": after, "artwork": result}
+        atomic_json(manifest_path, manifest)
     else:
+        # Keep the existing isolated manual artwork flow. Its result uses
+        # the same publication journal and no-op completion below.
+        directory.mkdir(parents=True, exist_ok=True)
         before = await asyncio.to_thread(sha256_file, path)
         if not asset.get("sha256") or before != asset["sha256"]:
             raise ValueError("Audio changed externally; verify it before changing artwork")
         staged = directory / "image.opus"
-        await asyncio.to_thread(atomic_copy, path, staged)
+        await finish_file_mutation(atomic_copy, path, staged)
         result = await pipeline.bridge(job, track, directory, "artwork", path=str(staged),
-            selection=payload.get("selection"), framing=payload["framing"], refresh=payload["refresh"],
-            **({"repair_shared": True} if payload.get("repair_shared") else {}))
+            selection=payload.get("selection"), framing=payload["framing"], refresh=payload["refresh"])
         manifest = {"asset_id": asset["id"], "path": str(path), "before": before,
                     "after": await asyncio.to_thread(sha256_file, staged), "artwork": result}
         atomic_json(manifest_path, manifest)
     pipeline.checkpoint(job, "applying")
     current = await asyncio.to_thread(sha256_file, path)
     swap = swap_phase(current, manifest["before"], manifest["after"])
-    if swap == SwapPhase.STAGED:
-        staged = directory / "image.opus"
-        if not staged.is_file() or await asyncio.to_thread(sha256_file, staged) != manifest["after"]:
-            raise ValueError("Staged artwork changed; refusing replacement")
-        await asyncio.to_thread(atomic_copy, staged, path)
-    elif swap == SwapPhase.CONFLICT:
-        raise ValueError("Audio changed during artwork review; it was not overwritten")
-    refreshed = await pipeline.bridge(job, track, directory, "refresh", path=str(path))
-    if await asyncio.to_thread(sha256_file, path) != manifest["after"]:
-        raise ValueError("Audio changed during synchronization; verify it before retrying")
-    stat = path.stat()
-    with store.db() as con:
-        con.execute("BEGIN IMMEDIATE")
-        latest = con.execute("SELECT current_asset_id FROM tracks WHERE id=? AND user_id=?", (track["id"], track["user_id"])).fetchone()
-        if not latest or latest["current_asset_id"] != asset["id"]:
-            raise ValueError("Audio changed before committing artwork")
-        con.execute("UPDATE assets SET sha256=?,size_bytes=?,mtime_ns=? WHERE id=? AND state='CURRENT'",
-                    (manifest["after"], stat.st_size, stat.st_mtime_ns, asset["id"]))
-        Artwork.record(con, track, manifest["artwork"])
-        con.execute("UPDATE tracks SET beets_id=COALESCE(?,beets_id),operation_state=?,operation_kind=?,operation_error=?,updated_at=? WHERE id=?",
-                    (refreshed.get("beets_id"), payload["previous_state"], payload["previous_kind"], payload["previous_error"], utcnow(), track["id"]))
-        store._record_receipt_locked(con, operation, track["user_id"], track["id"], track["id"], "artwork",
-            {"kind": "ARTWORK", "target_id": track["id"], "previous_state": payload["previous_state"],
-             "previous_kind": payload["previous_kind"], "previous_error": payload["previous_error"]}, finalized=True)
-    for warning in manifest["artwork"].get("warnings", []):
-        pipeline.report(job)("WARNING", warning)
+    changed = manifest["before"] != manifest["after"]
+    publication_started = changed and swap == SwapPhase.PUBLISHED
+    try:
+        if swap == SwapPhase.STAGED:
+            staged = directory / "image.opus"
+            if not staged.is_file() or await asyncio.to_thread(sha256_file, staged) != manifest["after"]:
+                raise ValueError("Staged artwork changed; refusing replacement")
+            publication_started = True
+            await finish_file_mutation(atomic_copy, staged, path)
+        elif swap == SwapPhase.CONFLICT:
+            raise ValueError("Audio changed during artwork review; it was not overwritten")
+        refreshed = None
+        if changed:
+            # A picture-only update has no reason to initialize provider
+            # plugins, reanalyse loudness, or rewrite tags through Beets.
+            refreshed = await pipeline.bridge(job, track, directory,
+                        "artwork_refresh" if repair else "refresh", path=str(path))
+            if await asyncio.to_thread(sha256_file, path) != manifest["after"]:
+                raise ValueError("Audio changed during synchronization; verify it before retrying")
+        commit_result(store, track, asset, payload, manifest, path.stat(), refreshed)
+    except Exception as exc:
+        if repair and publication_started:
+            try:
+                if await asyncio.to_thread(sha256_file, path) == manifest["after"]:
+                    raise DeferredOperation("Finishing published artwork synchronization: " + str(exc)) from exc
+            except OSError:
+                raise DeferredOperation("Checking interrupted artwork publication: " + str(exc)) from exc
+        raise
     shutil.rmtree(directory, ignore_errors=True)
-    pipeline.report(job)("INFO", "Per-track artwork updated; encoded audio and pending review retained")
+    report_result(pipeline, job, manifest)
 
 
 def queue_merge_followup(store, receipt):

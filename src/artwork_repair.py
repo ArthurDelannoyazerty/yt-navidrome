@@ -1,14 +1,12 @@
 """Explicit maintenance for legacy shared album artwork.
 
-Do not infer that every shared digest is wrong or delete unregistered folder
-art. Work uses the existing per-track queue and publication journal.
+Do not infer that every shared digest is wrong. Quarantine conventional
+covers only in the managed flat audio folder. Work uses the durable queue.
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
-import sqlite3
-
 from artwork_jobs import queue, revision
 from common import atomic_copy, sha256_file
 
@@ -16,25 +14,31 @@ SIDECARS = {"cover.jpg", "cover.jpeg", "cover.png", "cover.webp"}
 
 
 def quarantine_shared(store, user):
-    """Move only exact flat-directory Beets artpaths to a content-hash backup."""
+    """Back up conventional flat-folder covers, including detached artpaths.
+
+    Only the importer-managed audio/ directory is eligible. A cover.jpg in
+    that directory cannot represent one album. Preserve unrelated names and
+    other directories; never follow a symlink.
+    """
     from common import LIBRARY
-    dbpath = store.path.parent / "beets" / user / "library.db"
+    store.require_user(user)
     folder = LIBRARY.resolve() / user / "audio"
-    if not dbpath.is_file() or not folder.is_dir() or folder.resolve() != folder:
+    if not folder.is_dir() or folder.resolve() != folder:
         return [], []
-    try:
-        with sqlite3.connect(dbpath.resolve().as_uri() + "?mode=ro", uri=True) as con:
-            artpaths = con.execute("SELECT DISTINCT artpath FROM albums WHERE artpath IS NOT NULL").fetchall()
-    except sqlite3.Error as exc:
-        return [], ["Could not inspect legacy Beets artwork paths: " + str(exc)]
+    prefix = str(folder) + "/"
+    owned = store.one("""SELECT 1 FROM tracks t JOIN assets a ON a.id=t.current_asset_id
+        WHERE t.user_id=? AND a.state='CURRENT' AND a.path=t.file_path
+        AND substr(a.path,1,?)=? LIMIT 1""", (user, len(prefix), prefix))
+    if not owned:
+        return [], []
     moved, warnings = [], []
-    for (value,) in artpaths:
-        if not value:
-            continue
+    try:
+        paths = [path for path in folder.iterdir() if path.name.lower() in SIDECARS]
+    except OSError as exc:
+        return [], ["Could not inspect flat-folder covers: " + str(exc)]
+    for path in paths:
         try:
-            path = Path(os.fsdecode(value))
-            if (path.parent != folder or path.name.lower() not in SIDECARS
-                    or path.is_symlink() or not path.is_file() or path.resolve() != path):
+            if path.is_symlink() or not path.is_file() or path.resolve() != path:
                 continue
             before = sha256_file(path)
             destination = store.path.parent / "artwork" / "legacy-shared" / user / (before + "-" + path.name)
@@ -46,6 +50,11 @@ def quarantine_shared(store, user):
             if sha256_file(destination) != before or sha256_file(path) != before:
                 raise ValueError("Shared cover changed during backup; original retained")
             path.unlink()
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             moved.append(str(destination))
             store.event("INFO", "Backed up legacy shared artwork to " + str(destination), user=user)
         except (OSError, ValueError, TypeError) as exc:

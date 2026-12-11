@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import time
 import uuid
 import warnings
 from pathlib import Path
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 import requests
@@ -126,6 +128,42 @@ def embedded(path):
     return None
 
 
+def _render(raw, framing, crop):
+    image = decode(raw)
+    if framing == "trim" and crop:
+        image = image.crop(tuple(json.loads(crop)))
+    elif framing == "crop":
+        side = min(image.size); image = ImageOps.fit(image, (side, side), Image.Resampling.LANCZOS)
+    elif framing == "fit":
+        side = max(image.size); image = ImageOps.pad(image, (side, side), color=(24, 24, 24))
+    image.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+    output = io.BytesIO(); image.save(output, "JPEG", quality=92, optimize=True)
+    return output.getvalue()
+
+
+_cached_render = lru_cache(maxsize=16)(_render)
+
+
+def write_front_cover(path, data):
+    """Replace only the front image in the staged Opus tags; no audio encoding."""
+    picture = Picture(); picture.type = 3; picture.mime = "image/jpeg"; picture.desc = "Front cover"
+    with Image.open(io.BytesIO(data)) as image:
+        picture.width, picture.height = image.size
+    picture.depth, picture.data = 24, data
+    audio = OggOpus(str(path))
+    other = []
+    for value in audio.get("metadata_block_picture", []):
+        try:
+            if Picture(base64.b64decode(value, validate=True)).type in {0, 3}:
+                continue
+        except Exception:
+            pass  # Preserve unrelated or malformed optional pictures.
+        other.append(value)
+    audio["metadata_block_picture"] = [base64.b64encode(picture.write()).decode("ascii"), *other]
+    audio.save()
+    os.utime(path, None)
+
+
 def transfer_origin(con, source, target, origin):
     """Transfer image provenance atomically with origin merge/separation."""
     if source == target:
@@ -210,13 +248,10 @@ class Artwork:
         return self.store.one("SELECT * FROM artwork_candidates WHERE id=?", (identity,))
 
     def release_candidate(self, track, fetch, *, force=False):
-        """Cache only independently fetched, exact-release artwork.
+        """Share exact-release downloads between the serial bridge and bulk readers.
 
-        Never trust Beets' album.artpath or a pre-existing cover in the music
-        directory. A release index points to the immutable content-addressed
-        JPEG. Track-owned candidate rows keep existing manual selection and
-        origin-transfer behavior. A short negative TTL avoids hammering CAA
-        for releases without covers; it is not a permanent negative result.
+        Lock only a cache miss, not file publication. Independent releases can
+        be fetched concurrently. Check the index again after taking the lock.
         """
         try:
             release = str(uuid.UUID(track.get("release_id") or ""))
@@ -224,28 +259,51 @@ class Artwork:
             return None
         index = self.root / "releases" / (release + ".json")
         url = "https://coverartarchive.org/release/" + release
-        try:
-            saved = json.loads(index.read_text())
-            if saved.get("digest"):
-                path = self.path(saved["digest"])
-                if path.stat().st_size <= MAX_BYTES:
-                    raw = path.read_bytes()
-                    if hashlib.sha256(raw).hexdigest() == saved["digest"]:
-                        return self.cache(track, raw, RELEASE_COVER, "Verified release cover",
-                                          url=url, release=track["release_id"], normalized=True)
-            elif not force and float(saved.get("retry_at", 0)) > time.time():
-                return None
-        except (OSError, ValueError, TypeError, AttributeError, KeyError):
-            pass
-        data = fetch(release)
+
+        def cached():
+            try:
+                saved = json.loads(index.read_text())
+                if saved.get("digest"):
+                    path = self.path(saved["digest"])
+                    if path.stat().st_size <= MAX_BYTES:
+                        raw = path.read_bytes()
+                        if hashlib.sha256(raw).hexdigest() == saved["digest"]:
+                            return True, self.cache(track, raw, RELEASE_COVER,
+                                "Verified release cover", url=url, release=track["release_id"], normalized=True)
+                elif not force and float(saved.get("retry_at", 0)) > time.time():
+                    if saved.get("deferred"):
+                        from http_policy import ApiDeferred
+                        raise ApiDeferred(saved["deferred"], retry_at=saved["retry_at"])
+                    return True, None
+            except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                if isinstance(exc, requests.RequestException):
+                    raise  # A provider cooldown is not a cache miss.
+            return False, None
+
+        hit, value = cached()
+        if hit or fetch is None:
+            return value
         index.parent.mkdir(parents=True, exist_ok=True)
-        if not data:
-            atomic_json(index, {"retry_at": time.time() + RELEASE_MISS_TTL})
-            return None
-        candidate = self.cache(track, data, RELEASE_COVER, "Verified release cover",
-                               url=url, release=track["release_id"])
-        atomic_json(index, {"digest": candidate["digest"]})
-        return candidate
+        with index.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            hit, value = cached()
+            if hit:
+                return value
+            try:
+                data = fetch(release)
+            except requests.RequestException as exc:
+                from http_policy import ApiDeferred
+                if isinstance(exc, ApiDeferred):
+                    atomic_json(index, {"retry_at": float(exc.retry_at or time.time() + 60),
+                                        "deferred": str(exc)})
+                raise
+            if not data:
+                atomic_json(index, {"retry_at": time.time() + RELEASE_MISS_TTL})
+                return None
+            candidate = self.cache(track, data, RELEASE_COVER, "Verified release cover",
+                                   url=url, release=track["release_id"])
+            atomic_json(index, {"digest": candidate["digest"]})
+            return candidate
 
     def legacy_collision(self, candidate):
         """An old digest attributed to different releases is suspect, not proof.
@@ -295,8 +353,8 @@ class Artwork:
             return False
 
     @staticmethod
-    def download(url):
-        with requests.get(url, timeout=(5, 15), stream=True, allow_redirects=False) as response:
+    def download(url, *, get=None):
+        with (get or requests.get)(url, timeout=(5, 15), stream=True, allow_redirects=False) as response:
             response.raise_for_status()
             if response.status_code != 200 or int(response.headers.get("Content-Length", "0")) > MAX_BYTES:
                 raise ValueError("Thumbnail is unavailable or too large")
@@ -307,8 +365,8 @@ class Artwork:
                 content.extend(chunk)
             return bytes(content)
 
-    def collect(self, track, force=False):
-        """Only called in the isolated worker with the shared provider HTTP policy."""
+    def collect(self, track, force=False, *, get=None, strict_provider=False):
+        """Fetch source images through the caller's shared HTTP policy."""
         key = os.getenv("YT_API_KEY", "").strip()
         if not key:
             return ["YouTube cover lookup needs the configured API key"]
@@ -324,7 +382,7 @@ class Artwork:
         messages = ["Thumbnail comparison is limited to the first 50 associated videos"] if len(origins) > 50 else []
         ids = {o["media_key"]: o for o in origins[:50]}
         try:
-            with requests.get("https://www.googleapis.com/youtube/v3/videos", params={"part": "snippet", "id": ",".join(ids)},
+            with (get or requests.get)("https://www.googleapis.com/youtube/v3/videos", params={"part": "snippet", "id": ",".join(ids)},
                 headers={"X-Goog-Api-Key": key, "User-Agent": os.getenv("HTTP_USER_AGENT", "Music-Ingestor/0.3")},
                 timeout=(5, 20), allow_redirects=False) as response:
                 response.raise_for_status()
@@ -349,15 +407,24 @@ class Artwork:
                     cached = self.store.one("SELECT * FROM artwork_candidates WHERE origin_id=? AND source_url=? ORDER BY created_at DESC LIMIT 1", (origin["id"], url))
                     try:
                         if force or not cached:
-                            self.cache(track, self.download(url), "youtube", origin["title"], origin=origin, url=url)
+                            self.cache(track, self.download(url, get=get) if get else self.download(url),
+                                       "youtube", origin["title"], origin=origin, url=url)
                         else:
                             self.render(cached, "original")
                         successes += 1
-                    except (requests.RequestException, ValueError, OSError):
+                    except (requests.RequestException, ValueError, OSError) as exc:
+                        if strict_provider:
+                            from http_policy import ApiDeferred
+                            if isinstance(exc, ApiDeferred):
+                                raise
                         continue
                     if successes >= 2:
                         break
-        except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError):
+        except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError) as exc:
+            if strict_provider:
+                from http_policy import ApiDeferred
+                if isinstance(exc, ApiDeferred):
+                    raise
             messages.append("YouTube covers could not be refreshed; cached images and audio were retained")
         return messages
 
@@ -370,19 +437,21 @@ class Artwork:
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != candidate["digest"]:
             raise ValueError("Cached image changed; refusing to apply it")
-        image = decode(raw)
-        if framing == "trim" and candidate["crop"]:
-            image = image.crop(tuple(json.loads(candidate["crop"])))
-        elif framing == "crop":
-            side = min(image.size); image = ImageOps.fit(image, (side, side), Image.Resampling.LANCZOS)
-        elif framing == "fit":
-            side = max(image.size); image = ImageOps.pad(image, (side, side), color=(24, 24, 24))
-        image.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
-        output = io.BytesIO(); image.save(output, "JPEG", quality=92, optimize=True)
-        return output.getvalue()
+        # Reuse exact rendering across tracks of a release. Always hash-check
+        # the source blob first, and bound the memory used by cached images.
+        renderer = _cached_render if len(raw) <= 512 * 1024 else _render
+        return renderer(raw, framing, candidate["crop"])
 
-    def apply(self, track, path, *, selection=None, framing="original", refresh=False, source_reset=False,
-              release_fetcher=None, repair_shared=False):
+    def apply(self, track, path, **kwargs):
+        result, image = self.plan(track, path, **kwargs)
+        if image is not None:
+            write_front_cover(path, image)
+        return result
+
+    def plan(self, track, path, *, selection=None, framing="original", refresh=False, source_reset=False,
+             release_fetcher=None, repair_shared=False, get=None, strict_provider=False):
+        """Return a decision and optional replacement bytes; never write audio."""
+        rendered = None
         previous = self.preference(track)
         pinned = bool(previous and previous["mode"] == "manual")
         if pinned and track.get("artwork_split"):
@@ -390,7 +459,7 @@ class Artwork:
         chosen, messages, mode = None, [], "auto"
         if repair_shared and pinned:
             return {"candidate_id": previous["candidate_id"], "mode": "manual",
-                    "framing": previous["framing"], "warnings": ["Manual artwork retained"]}
+                    "framing": previous["framing"], "warnings": ["Manual artwork retained"]}, None
         if selection and selection != "auto":
             chosen, mode = self.owned(selection, track), "manual"
         elif pinned and selection != "auto" and not refresh:
@@ -419,6 +488,10 @@ class Artwork:
                     verified = self.release_candidate(track, release_fetcher,
                                                       force=refresh and not repair_shared)
                 except (requests.RequestException, ValueError, OSError) as exc:
+                    if strict_provider:
+                        from http_policy import ApiDeferred
+                        if isinstance(exc, ApiDeferred):
+                            raise
                     messages.append("Release cover could not be verified: " + str(exc))
             def compatible(c):
                 # Old coverart candidates may have come from the shared
@@ -438,7 +511,8 @@ class Artwork:
                 eligible.insert(0, verified)
             if refresh or not any(c["source_type"] in {RELEASE_COVER, "embedded"} for c in eligible):
                 if not repair_shared or (suspect and not any(c["source_type"] == "youtube" for c in eligible)):
-                    messages.extend(self.collect(track, force=refresh and not repair_shared))
+                    messages.extend(self.collect(track, force=refresh and not repair_shared,
+                        **({"get": get, "strict_provider": strict_provider} if get else {})))
                     eligible = [c for c in self.candidates(track) if compatible(c)]
                     if verified and compatible(verified) and not any(c["id"] == verified["id"] for c in eligible):
                         eligible.insert(0, verified)
@@ -450,35 +524,29 @@ class Artwork:
                         continue
                     candidate_framing = "trim" if candidate["crop"] else "original"
                     try:
-                        self.render(candidate, candidate_framing)
+                        rendered = self.render(candidate, candidate_framing)
                         chosen, framing = candidate, candidate_framing
                         break
                     except (ValueError, OSError):
                         continue
         if chosen:
-            data = self.render(chosen, framing)
-            picture = Picture(); picture.type = 3; picture.mime = "image/jpeg"; picture.desc = "Front cover"
-            with Image.open(io.BytesIO(data)) as image:
-                picture.width, picture.height = image.size
-            picture.depth, picture.data = 24, data
-            if embedded(path) != data:
-                audio = OggOpus(str(path))
-                audio["metadata_block_picture"] = [base64.b64encode(picture.write()).decode("ascii")]
-                audio.save()
+            data = rendered if rendered is not None else self.render(chosen, framing)
+            result = {"candidate_id": chosen["id"], "mode": mode, "framing": framing, "warnings": messages}
+            return result, None if embedded(path) == data else data
         else:
             if repair_shared:
                 messages.append("No independent replacement verified; current artwork retained. Retry repair when a release/source cover is available.")
                 return {"candidate_id": previous["candidate_id"] if previous else None,
                         "mode": previous["mode"] if previous else "auto",
                         "framing": previous["framing"] if previous else "original",
-                        "warnings": messages, "unresolved": True}
+                        "warnings": messages, "unresolved": True}, None
             messages.append("No usable cover found. The current image, if any, was retained; manual upload is available.")
             # Keep provenance for unchanged old images so a later repair can
             # still identify them. Never relabel an unverified legacy image.
             if previous and previous["mode"] == "auto" and not source_reset and matches_current(current_candidate):
                 return {"candidate_id": previous["candidate_id"], "mode": "auto",
-                        "framing": previous["framing"], "warnings": messages}
-        return {"candidate_id": chosen["id"] if chosen else None, "mode": mode, "framing": framing, "warnings": messages}
+                        "framing": previous["framing"], "warnings": messages}, None
+        return {"candidate_id": None, "mode": mode, "framing": framing, "warnings": messages}, None
 
     @staticmethod
     def record(con, track, value):

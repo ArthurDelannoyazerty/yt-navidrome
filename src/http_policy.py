@@ -105,8 +105,9 @@ def is_musicbrainz_transient(message: str) -> bool:
 
 
 class HttpPolicy:
-    def __init__(self, store: Store, report=None):
+    def __init__(self, store: Store, report=None, *, due_slots=False):
         self.store = store
+        self.due_slots = due_slots
         self.report = report or (lambda level, text: store.event(level, text))
         self.failures = []
         self.deferred_failures = []
@@ -188,6 +189,27 @@ class HttpPolicy:
             if waiting:
                 self.store.execute("DELETE FROM musicbrainz_waiters WHERE id=?", (waiter,))
 
+    def _due_slot(self, host, interval):
+        """Concurrent cover readers reserve only a due slot.
+
+        Recheck the shared cooldown after every sleep. Reserving future slots
+        would let queued readers run through a newly received Retry-After.
+        """
+        deadline = time.monotonic() + 5.0
+        while True:
+            with self.store.db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                row = con.execute("SELECT next_at FROM api_clock WHERE host=?", (host,)).fetchone()
+                wait = max(0.0, float(row[0]) - now) if row else 0.0
+                if wait == 0:
+                    con.execute("INSERT INTO api_clock VALUES (?,?) ON CONFLICT(host) DO UPDATE SET next_at=excluded.next_at",
+                                (host, now + interval))
+                    return
+            if wait > 5 or time.monotonic() + wait > deadline:
+                raise self._defer(f"{host}: waiting for provider cooldown", now + max(wait, interval))
+            time.sleep(wait)
+
     def send(self, original, session, request, **kwargs):
         host = urlsplit(request.url).hostname or "unknown"
         interval = 0.4 if host == "api.acoustid.org" else 1.1
@@ -198,6 +220,9 @@ class HttpPolicy:
         for attempt in range(3):
             if host == "musicbrainz.org":
                 self._musicbrainz_slot()
+                wait = 0
+            elif self.due_slots:
+                self._due_slot(host, interval)
                 wait = 0
             else:
                 wait = self.store.reserve_api(host, interval)
