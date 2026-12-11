@@ -21,7 +21,7 @@ paths:
   singleton: audio/$pipeline_id
 fetchart:
   auto: false
-  sources: [coverart]
+  sources: [{coverart: release}]
 embedart:
   auto: false
   remove_art_file: false

@@ -1181,6 +1181,7 @@ class Store:
             query += (" ORDER BY CASE WHEN json_extract(payload,'$.stop_after_commit')=1 "
                       "THEN 0 WHEN kind='purge_source' THEN 1 "
                       "WHEN json_extract(payload,'$.mode')='language_change' THEN 3 "
+                      "WHEN json_extract(payload,'$.mode')='artwork' AND json_extract(payload,'$.repair_shared')=1 THEN 4 "
                       "WHEN json_extract(payload,'$.mode')='audio_analysis' THEN 4 "
                       "ELSE 2 END,id LIMIT 1")
             row = con.execute(query, (time.time(),)).fetchone()

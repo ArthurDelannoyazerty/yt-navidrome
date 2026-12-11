@@ -19,7 +19,8 @@ def revision(con, track):
     return hashlib.sha256(json.dumps([correction_revision(track), dict(pref) if pref else None], sort_keys=True).encode()).hexdigest()
 
 
-def queue(store, track_id, user, reviewed_revision, *, selection=None, framing="original", refresh=False):
+def queue(store, track_id, user, reviewed_revision, *, selection=None, framing="original", refresh=False,
+          repair_shared=False):
     if framing not in FRAMINGS:
         raise ValueError("Unknown image framing")
     with store.db() as con:
@@ -29,6 +30,10 @@ def queue(store, track_id, user, reviewed_revision, *, selection=None, framing="
             raise LookupError("Track not found for this library")
         if reviewed_revision != revision(con, track):
             raise ValueError("This track changed; reopen its artwork and review again")
+        if repair_shared:
+            if selection or con.execute("SELECT 1 FROM artwork_preferences WHERE track_id=? AND user_id=? AND mode='manual'",
+                                        (track_id, user)).fetchone():
+                raise ValueError("Shared-cover repair never changes a manual artwork selection")
         if track["health"] != "AVAILABLE" or not track["current_asset_id"]:
             raise ValueError("Download audio before changing artwork")
         if track["operation_state"] not in {"IDLE", "NEEDS_APPROVAL", "STOPPED"} or con.execute(
@@ -42,7 +47,8 @@ def queue(store, track_id, user, reviewed_revision, *, selection=None, framing="
         ).fetchone():
             raise LookupError("Artwork is not available on this track")
         payload = {"mode": "artwork", "operation": uuid.uuid4().hex, "selection": selection,
-                   "framing": framing, "refresh": bool(refresh), "asset_id": track["current_asset_id"],
+                   "framing": framing, "refresh": bool(refresh), "repair_shared": bool(repair_shared),
+                   "asset_id": track["current_asset_id"],
                    "previous_state": track["operation_state"], "previous_kind": track["operation_kind"],
                    "previous_error": track["operation_error"]}
         if not store.enqueue("track", track_id, user, payload, con=con):
@@ -86,7 +92,8 @@ async def process(pipeline, job):
         staged = directory / "image.opus"
         await asyncio.to_thread(atomic_copy, path, staged)
         result = await pipeline.bridge(job, track, directory, "artwork", path=str(staged),
-            selection=payload.get("selection"), framing=payload["framing"], refresh=payload["refresh"])
+            selection=payload.get("selection"), framing=payload["framing"], refresh=payload["refresh"],
+            **({"repair_shared": True} if payload.get("repair_shared") else {}))
         manifest = {"asset_id": asset["id"], "path": str(path), "before": before,
                     "after": await asyncio.to_thread(sha256_file, staged), "artwork": result}
         atomic_json(manifest_path, manifest)

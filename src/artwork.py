@@ -10,6 +10,8 @@ import math
 import os
 import re
 import tempfile
+import time
+import uuid
 import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,12 +21,15 @@ from mutagen.flac import Picture
 from mutagen.oggopus import OggOpus
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
-from common import utcnow
+from common import atomic_json, utcnow
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 20_000_000
 MAX_CANDIDATES = 120
 FRAMINGS = {"original", "trim", "fit", "crop"}
+RELEASE_COVER = "release_cover"
+LEGACY_TYPES = {"coverart", "embedded"}
+RELEASE_MISS_TTL = 900
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS artwork_candidates (
  id TEXT PRIMARY KEY,
@@ -44,6 +49,7 @@ CREATE TABLE IF NOT EXISTS artwork_candidates (
  created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS artwork_track ON artwork_candidates(user_id,track_id);
+CREATE INDEX IF NOT EXISTS artwork_digest_release ON artwork_candidates(user_id,digest,source_type,release_id);
 CREATE TABLE IF NOT EXISTS artwork_preferences (
  track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
  user_id TEXT NOT NULL REFERENCES users(name),
@@ -102,7 +108,7 @@ def rank(image, source_type, crop=None):
     gray = ImageOps.grayscale(image)
     gray.thumbnail((192, 192))
     sharpness = min(20.0, math.log1p(ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES)).var[0]))
-    priority = {"coverart": 600, "embedded": 500, "upload": 450, "youtube": 100}[source_type]
+    priority = {RELEASE_COVER: 800, "coverart": 600, "embedded": 500, "upload": 450, "youtube": 100}[source_type]
     return priority + (100 if min(w, h) >= 256 and min(w, h) / max(w, h) >= .96 else 0) + min(min(w, h), 1600) / 40 + sharpness
 
 
@@ -164,13 +170,17 @@ class Artwork:
             raise LookupError("Artwork is no longer available on this track")
         return candidate
 
-    def cache(self, track, data, source_type, label, *, origin=None, url="", recording=None, release=None):
+    def cache(self, track, data, source_type, label, *, origin=None, url="", recording=None, release=None, normalized=False):
         image = decode(data)
         if source_type == "youtube" and (min(image.size) < 160 or ImageOps.grayscale(image).entropy() < .05):
             raise ValueError("Thumbnail is a placeholder or too small")
-        output = io.BytesIO()
-        image.save(output, "JPEG", quality=92, optimize=True)
-        content = output.getvalue()
+        if normalized:
+            # Internal release cache entries have already been normalized and hash checked.
+            content = data
+        else:
+            output = io.BytesIO()
+            image.save(output, "JPEG", quality=92, optimize=True)
+            content = output.getvalue()
         digest = hashlib.sha256(content).hexdigest()
         owner = origin["track_id"] if origin else track["id"]
         identity = hashlib.sha256(json.dumps([owner, origin["id"] if origin else None, digest, source_type, recording, release]).encode()).hexdigest()
@@ -197,6 +207,59 @@ class Artwork:
                  label[:200], image.width, image.height, json.dumps(crop) if crop else None,
                  rank(image, source_type, crop), recording, release, utcnow()))
         return self.store.one("SELECT * FROM artwork_candidates WHERE id=?", (identity,))
+
+    def release_candidate(self, track, fetch, *, force=False):
+        """Cache only independently fetched, exact-release artwork.
+
+        Never trust Beets' album.artpath or a pre-existing cover in the music
+        directory. A release index points to the immutable content-addressed
+        JPEG. Track-owned candidate rows keep existing manual selection and
+        origin-transfer behavior. A short negative TTL avoids hammering CAA
+        for releases without covers; it is not a permanent negative result.
+        """
+        try:
+            release = str(uuid.UUID(track.get("release_id") or ""))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        index = self.root / "releases" / (release + ".json")
+        url = "https://coverartarchive.org/release/" + release
+        try:
+            saved = json.loads(index.read_text())
+            if saved.get("digest"):
+                path = self.path(saved["digest"])
+                if path.stat().st_size <= MAX_BYTES:
+                    raw = path.read_bytes()
+                    if hashlib.sha256(raw).hexdigest() == saved["digest"]:
+                        return self.cache(track, raw, RELEASE_COVER, "Verified release cover",
+                                          url=url, release=track["release_id"], normalized=True)
+            elif not force and float(saved.get("retry_at", 0)) > time.time():
+                return None
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            pass
+        data = fetch(release)
+        index.parent.mkdir(parents=True, exist_ok=True)
+        if not data:
+            atomic_json(index, {"retry_at": time.time() + RELEASE_MISS_TTL})
+            return None
+        candidate = self.cache(track, data, RELEASE_COVER, "Verified release cover",
+                               url=url, release=track["release_id"])
+        atomic_json(index, {"digest": candidate["digest"]})
+        return candidate
+
+    def legacy_collision(self, candidate):
+        """An old digest attributed to different releases is suspect, not proof.
+
+        Genuine reissues can share a cover. Only legacy (not provider-verified)
+        candidates are considered for source fallback. This evidence is scoped
+        to one user's library.
+        """
+        if not candidate or candidate["source_type"] not in LEGACY_TYPES:
+            return False
+        return bool(self.store.one("""SELECT 1 FROM artwork_candidates
+            WHERE user_id=? AND digest=? AND source_type IN ('coverart','embedded')
+            GROUP BY digest HAVING COUNT(DISTINCT NULLIF(release_id,''))>1
+            AND SUM(source_type='coverart')>0""",
+            (candidate["user_id"], candidate["digest"])))
 
     def capture(self, track, path, *, origin=None, source_type="embedded"):
         data = embedded(path)
@@ -317,26 +380,60 @@ class Artwork:
         output = io.BytesIO(); image.save(output, "JPEG", quality=92, optimize=True)
         return output.getvalue()
 
-    def apply(self, track, path, *, selection=None, framing="original", refresh=False, source_reset=False):
+    def apply(self, track, path, *, selection=None, framing="original", refresh=False, source_reset=False,
+              release_fetcher=None, repair_shared=False):
         previous = self.preference(track)
         pinned = bool(previous and previous["mode"] == "manual")
         if pinned and track.get("artwork_split"):
             pinned = any(c["id"] == previous["candidate_id"] for c in self.candidates(track))
         chosen, messages, mode = None, [], "auto"
+        if repair_shared and pinned:
+            return {"candidate_id": previous["candidate_id"], "mode": "manual",
+                    "framing": previous["framing"], "warnings": ["Manual artwork retained"]}
         if selection and selection != "auto":
             chosen, mode = self.owned(selection, track), "manual"
         elif pinned and selection != "auto" and not refresh:
             chosen, framing, mode = self.owned(previous["candidate_id"], track), previous["framing"], "manual"
         else:
-            if not source_reset:
+            current_candidate = None
+            if previous and previous["candidate_id"]:
+                try:
+                    current_candidate = self.owned(previous["candidate_id"], track)
+                except LookupError:
+                    pass
+            suspect = self.legacy_collision(current_candidate)
+            if not source_reset and not repair_shared:
                 origin = self.store.one("SELECT * FROM track_origins WHERE id=?", (track.get("artwork_origin_id"),)) if track.get("artwork_split") else None
                 self.capture(track, path, origin=origin)
+            verified = None
+            if release_fetcher and not source_reset and track.get("release_id"):
+                try:
+                    verified = self.release_candidate(track, release_fetcher,
+                                                      force=refresh and not repair_shared)
+                except (requests.RequestException, ValueError, OSError) as exc:
+                    messages.append("Release cover could not be verified: " + str(exc))
             def compatible(c):
-                return c["source_type"] != "upload" and (not c["recording_id"] or c["recording_id"] == track.get("mbid")) and (not c["release_id"] or c["release_id"] == track.get("release_id"))
+                # Old coverart candidates may have come from the shared
+                # cover.jpg. Keep them available for explicit manual selection
+                # but never automatically propagate them again.
+                if c["source_type"] in {"upload", "coverart"}:
+                    return False
+                if c["source_type"] == "embedded" and (repair_shared or self.legacy_collision(c)):
+                    return False
+                if repair_shared and not suspect and c["source_type"] != RELEASE_COVER:
+                    return False
+                return (not c["recording_id"] or c["recording_id"] == track.get("mbid")) and (not c["release_id"] or c["release_id"] == track.get("release_id"))
             eligible = [c for c in self.candidates(track) if compatible(c)]
-            if refresh or not any(c["source_type"] in {"coverart", "embedded"} for c in eligible):
-                messages.extend(self.collect(track, force=refresh))
-                eligible = [c for c in self.candidates(track) if compatible(c)]
+            # Split operations use origin-scoped candidates, but an independently
+            # fetched release cover is valid for this exact release too.
+            if verified and compatible(verified) and not any(c["id"] == verified["id"] for c in eligible):
+                eligible.insert(0, verified)
+            if refresh or not any(c["source_type"] in {RELEASE_COVER, "embedded"} for c in eligible):
+                if not repair_shared or (suspect and not any(c["source_type"] == "youtube" for c in eligible)):
+                    messages.extend(self.collect(track, force=refresh and not repair_shared))
+                    eligible = [c for c in self.candidates(track) if compatible(c)]
+                    if verified and compatible(verified) and not any(c["id"] == verified["id"] for c in eligible):
+                        eligible.insert(0, verified)
             if pinned and selection != "auto":
                 chosen, framing, mode = self.owned(previous["candidate_id"], track), previous["framing"], "manual"
             else:
@@ -356,11 +453,23 @@ class Artwork:
             with Image.open(io.BytesIO(data)) as image:
                 picture.width, picture.height = image.size
             picture.depth, picture.data = 24, data
-            audio = OggOpus(str(path))
-            audio["metadata_block_picture"] = [base64.b64encode(picture.write()).decode("ascii")]
-            audio.save()
+            if embedded(path) != data:
+                audio = OggOpus(str(path))
+                audio["metadata_block_picture"] = [base64.b64encode(picture.write()).decode("ascii")]
+                audio.save()
         else:
+            if repair_shared:
+                messages.append("No independent replacement verified; current artwork retained. Retry repair when a release/source cover is available.")
+                return {"candidate_id": previous["candidate_id"] if previous else None,
+                        "mode": previous["mode"] if previous else "auto",
+                        "framing": previous["framing"] if previous else "original",
+                        "warnings": messages, "unresolved": True}
             messages.append("No usable cover found. The current image, if any, was retained; manual upload is available.")
+            # Keep provenance for unchanged old images so a later repair can
+            # still identify them. Never relabel an unverified legacy image.
+            if previous and previous["mode"] == "auto" and not source_reset:
+                return {"candidate_id": previous["candidate_id"], "mode": "auto",
+                        "framing": previous["framing"], "warnings": messages}
         return {"candidate_id": chosen["id"] if chosen else None, "mode": mode, "framing": framing, "warnings": messages}
 
     @staticmethod

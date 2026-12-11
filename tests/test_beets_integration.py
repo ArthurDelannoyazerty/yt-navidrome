@@ -19,6 +19,7 @@ def test_config_keeps_native_match_thresholds():
     assert config["languages"] == ["en"]
     assert config["lyrics"]["synced"] is True
     assert config["lyrics"]["sources"] == ["lrclib"]
+    assert config["fetchart"]["sources"] == [{"coverart": "release"}]
 
 
 @pytest.mark.parametrize("user", ["admin", "guest"])
@@ -109,9 +110,15 @@ with patch("requests.sessions.Session.send", no_network):
         "title": "原曲の題名", "artist": "原作家",
         "album": "元のアルバム" if release else "",
     }
-    b.plugins["fetchart"].art_for_album = lambda *args, **kwargs: SimpleNamespace(
-        path=os.fsencode(cover)
-    )
+    fetched = []
+    def fetch_fixture(album, *args, **kwargs):
+        assert album.mb_albumid == fixture_album.album_id
+        assert album.mb_releasegroupid == ""
+        fetched.append(album.mb_albumid)
+        downloaded = cover.with_name("downloaded-" + cover.name)
+        copyfile(cover, downloaded)
+        return SimpleNamespace(path=os.fsencode(downloaded))
+    b.plugins["fetchart"].art_for_album = fetch_fixture
     b.plugins["lyrics"].find_lyrics = lambda *args, **kwargs: Lyrics(
         "[00:00.000]This is a test song\n[00:02.000]These words have timing",
         "lrclib",
@@ -126,6 +133,9 @@ with patch("requests.sessions.Session.send", no_network):
         "source_url": "https://example.test/track",
         "discovered_at": "2021-04-17T21:36:42Z",
     }
+    b.store.execute("""INSERT INTO tracks(id,user_id,title,discovery_basis,created_at,updated_at)
+        VALUES (?,?,?,'first_seen','2026-01-01','2026-01-01')""",
+        (track["id"], user, track["title"]))
     selected = {
         "mbid": fixture_track.track_id,
         "tags": fixture_track.item_data,
@@ -151,6 +161,20 @@ with patch("requests.sessions.Session.send", no_network):
     assert raw["description"] == [expected]
     assert "[00:02.000]" in tags.lyrics
     assert tags.images, "Artwork was not embedded"
+    from artwork import Artwork, embedded, RELEASE_COVER
+    service = Artwork(b.store)
+    art = service.owned(result["artwork"]["candidate_id"], track)
+    assert art["source_type"] == RELEASE_COVER and art["release_id"] == fixture_album.album_id
+    assert fetched == [fixture_album.album_id]
+    assert not list(final.parent.glob("cover.*"))
+    expected_cover = embedded(final)
+    # Simulate the legacy collision: another album overwrote the common path.
+    legacy_cover = final.parent / "cover.jpg"
+    Image.new("RGB", (64, 64), (220, 10, 10)).save(legacy_cover)
+    old_art = legacy_cover.read_bytes()
+    album_row = b.find_existing(track).get_album()
+    album_row.artpath = os.fsencode(legacy_cover)
+    album_row.store(inherit=False)
     assert tags.r128_track_gain is not None
     assert not final.with_suffix(".lrc").exists()
 
@@ -167,6 +191,10 @@ with patch("requests.sessions.Session.send", no_network):
     assert replacement["file_path"] == str(final)
     assert final.exists() and not final.with_name(final.stem + ".1.opus").exists()
     assert Path(b.find_existing(track).path.decode()) == final
+    assert embedded(final) == expected_cover
+    assert fetched == [fixture_album.album_id], "The exact release cache must be reused"
+    assert not b.find_existing(track).get_album().artpath
+    assert legacy_cover.read_bytes() == old_art, "Do not delete an existing sidecar during approval"
 
     # Library-wide language pass only touches a staged copy; no audio
     # download, identity reassignment, or random album selection.
