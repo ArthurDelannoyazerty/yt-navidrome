@@ -429,6 +429,10 @@ def test_shared_repair_action_backs_up_only_registered_sidecars_and_protects_pin
     cover.write_bytes(picture())
     unrelated = first_path.parent / "folder.jpg"
     unrelated.write_bytes(picture(color=(0, 100, 100)))
+    orphan = first_path.parent / "Cover.PNG"
+    orphan.write_bytes(picture(color=(100, 0, 100)))
+    symlink = first_path.parent / "cover.webp"
+    symlink.symlink_to(unrelated)
     guest_cover = environment[1] / "guest" / "audio" / "cover.jpg"
     guest_cover.write_bytes(picture())
     original = cover.read_bytes()
@@ -443,8 +447,10 @@ def test_shared_repair_action_backs_up_only_registered_sidecars_and_protects_pin
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["queued"] == 1 and result["pinned"] == 1
-        assert len(result["backups"]) == 1 and Path(result["backups"][0]).read_bytes() == original
-        assert not cover.exists() and unrelated.exists() and guest_cover.exists()
+        assert len(result["backups"]) == 2
+        assert any(Path(backup).read_bytes() == original for backup in result["backups"])
+        assert not cover.exists() and not orphan.exists()
+        assert unrelated.exists() and guest_cover.exists() and symlink.is_symlink()
         jobs = db.rows("SELECT * FROM jobs WHERE state='PENDING'")
         assert len(jobs) == 1 and jobs[0]["target"] == first
         assert json.loads(jobs[0]["payload"])["repair_shared"] is True
@@ -480,16 +486,24 @@ def test_shared_repair_worker_uses_linked_source_fallback_for_actual_collision(d
     calls = []
     async def bridge(job, track, directory, mode, **kwargs):
         calls.append(mode)
-        if mode == "artwork":
-            assert kwargs["repair_shared"]
-            return service.apply(track, kwargs["path"], repair_shared=True, release_fetcher=lambda _: None)
-        assert mode == "refresh"
+        assert mode == "artwork_refresh"
         return {"beets_id": 1}
     monkeypatch.setattr(pipeline, "bridge", bridge)
-    monkeypatch.setattr(service, "collect", lambda *a, **k: pytest.fail("Use the existing linked source candidate"))
+    monkeypatch.setattr(Artwork, "collect", lambda *a, **k: pytest.fail("Use the existing linked source candidate"))
+    monkeypatch.setattr("artwork_bulk.fetch_cover", lambda *a: None)
+    from audio_analysis import revision as analysis_revision
+    asset = db.current_asset(track["id"])
+    old = {**track, "asset_sha": asset["sha256"]}
+    db.execute("""INSERT INTO audio_analysis_tracks(track_id,user_id,revision,source_sha,engine_version,state,updated_at)
+        VALUES (?,?,?,?,'fixture','complete','2026-01-01')""",
+        (track["id"], track["user_id"], analysis_revision(old), asset["sha256"]))
     asyncio.run(pipeline.process_track(job))
     db.finish_job(job["id"])
-    assert calls == ["artwork", "refresh"]
+    assert calls == ["artwork_refresh"]
+    analysis = db.one("SELECT * FROM audio_analysis_tracks WHERE track_id=?", (track["id"],))
+    assert analysis["state"] == "complete"
+    new = {**track, "asset_sha": db.current_asset(track["id"])["sha256"]}
+    assert analysis["revision"] == analysis_revision(new) and analysis["source_sha"] == new["asset_sha"]
     assert service.preference(track)["candidate_id"] == fallback["id"]
     assert embedded(path) == service.render(fallback)
     assert packets(path) == before and other_path.read_bytes() == other_before

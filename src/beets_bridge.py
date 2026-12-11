@@ -20,7 +20,7 @@ from store import Store
 
 
 class Bridge:
-    def __init__(self, user: str):
+    def __init__(self, user: str, *, local_only=False):
         import beets
         from beets import config, plugins
         from beets.library import Library
@@ -36,7 +36,8 @@ class Bridge:
                 f"{level} {text}", file=sys.stderr, flush=True
             ),
         )
-        self.http.install()
+        if not local_only:
+            self.http.install()
         user_name(user)
         directory = (LIBRARY / user).resolve()
         directory.mkdir(parents=True, exist_ok=True)
@@ -53,17 +54,19 @@ class Bridge:
         config["fetchart"]["maxwidth"] = 1200
         config["fetchart"]["auto"] = False
         config["embedart"]["auto"] = False
-        plugins.load_plugins()
-        self.plugins = {plugin.name: plugin for plugin in plugins.find_plugins()}
-        expected = set(config["plugins"].as_str_seq())
-        if missing := expected - self.plugins.keys():
-            raise RuntimeError(
-                f"Required beets plugins did not load: {', '.join(sorted(missing))}"
-            )
-        import acoustid
-        acoustid.set_base_url("https://api.acoustid.org/v2/")
+        if not local_only:
+            plugins.load_plugins()
+            self.plugins = {plugin.name: plugin for plugin in plugins.find_plugins()}
+            expected = set(config["plugins"].as_str_seq())
+            if missing := expected - self.plugins.keys():
+                raise RuntimeError(
+                    f"Required beets plugins did not load: {', '.join(sorted(missing))}"
+                )
+            import acoustid
+            acoustid.set_base_url("https://api.acoustid.org/v2/")
         self.lib = Library(str(dbdir / "library.db"), directory=str(directory))
-        plugins.send("library_opened", lib=self.lib)
+        if not local_only:
+            plugins.send("library_opened", lib=self.lib)
         self.directory = directory
 
     @staticmethod
@@ -780,6 +783,10 @@ class Bridge:
 def main(request):
     mode = request["mode"]
     user = request.get("user") or request.get("track", {}).get("user_id")
+    if mode == "artwork_refresh":
+        # Only read the changed file's standard tags and update the existing
+        # Beets item. Do not initialize identification/artwork/lyrics plugins.
+        return Bridge(user, local_only=True).refresh_item(request["track"])
     bridge = Bridge(user)
     if mode == "audit_many":
         return bridge.audit_many(request["tracks"])

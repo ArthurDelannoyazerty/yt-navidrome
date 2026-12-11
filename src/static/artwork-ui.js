@@ -140,7 +140,7 @@
     finally { control.disabled = false; }
   }));
   $("repairSharedCovers").addEventListener("click", guard(async () => {
-    if (!confirm("Revalidate legacy automatic covers in the selected library and move Beets-registered shared cover files to a recoverable state backup? Manual artwork, audio and music metadata are retained.")) return;
+    if (!confirm("Revalidate legacy automatic covers in the selected library and move shared cover files from the managed audio folder to a recoverable state backup? Manual artwork, audio and music metadata are retained.")) return;
     const user = state.user, control = $("repairSharedCovers"); control.disabled = true;
     try {
       const data = await api("/api/artwork/repair-shared", {user_id: user});

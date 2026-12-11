@@ -43,20 +43,46 @@ releases have a 15-minute retry TTL, not a permanent negative cache. The
 recording/release IDs, audio packets and permanent filenames are unchanged.
 
 After upgrading, run **Maintenance > Repair shared covers** once for each
-library. This moves only Beets-registered audio/cover.{jpg,jpeg,png,webp} files
-into recoverable artwork/legacy-shared/<user>/ state backups (no unrelated
-folder art is removed) and queues idle tracks with legacy automatic album art
-or unverified release artwork. Manually pinned covers and verified/source
+library if you have not already queued repairs. Existing queued jobs resume
+with the faster path automatically. The action backs up conventional
+audio/cover.{jpg,jpeg,png,webp} files, including detached/orphaned Beets paths,
+under artwork/legacy-shared/<user>/. Only a managed flat audio folder
+containing registered audio is eligible; unrelated filenames, directories and
+symlinks are not touched. On startup, pending repair libraries also get this
+cheap sidecar cleanup. The action queues idle tracks with legacy automatic
+album art or unverified release artwork. Manually pinned covers and verified/source
 covers are skipped. The repair never recaptures a potentially incorrect image
 as new evidence. It prefers a verified exact-release cover. Where a legacy
 image digest is shared by different release IDs, a linked source-video cover
 can be used if the release has no art. A shared digest is only a suspicion:
 if there is no independent replacement, the old bytes stay intact and Activity
 reports a warning. Re-run the action for busy tracks or unresolved cases.
-The old candidates remain available for explicit manual selection. Repair jobs
-use the normal durable artwork publication path with lower queue priority than
-interactive operations. No Navidrome configuration is modified; rescan and
-refresh Navidrome artwork after the repair.
+The old candidates remain available for explicit manual selection.
+
+### Bulk performance and Navidrome
+
+Repair jobs stay durable and lower priority than interactive operations.
+Four bounded cache-only readers prepare a window of 16 jobs, interleaving
+release groups. They use the exact-release front-1200 Cover Art Archive
+endpoint, a per-release download lock, the shared provider clocks and
+Retry-After handling. Release groups reuse cached image bytes/rendering;
+temporary provider failures defer rather than masquerade as absent art.
+The serial worker only claims prepared jobs, so network waits do not occupy
+the file writer. Already-correct, pinned and unresolved covers skip staging,
+full-file hashing (when the existing stat still matches), Beets and file
+publication entirely. Actual changes use a verified staged copy and the
+existing recovery journal, a lightweight local Beets refresh, and preserve
+the completed audio-analysis revision when applicable. No extra inter-job
+network sleep is needed for these local publications.
+
+The actual front cover belongs in each Opus file's METADATA_BLOCK_PICTURE
+comment. A single shared cover.jpg is inappropriate in this flat directory.
+Navidrome normally prefers folder cover.*, folder.* and front.* for album
+artwork; setting CoverArtPriority and DiscArtPriority to embedded avoids
+that ambiguity. Per-track cover art reads embedded pictures when enabled.
+See https://www.navidrome.org/docs/usage/artwork/. No Navidrome configuration
+is modified by the importer; rescan/reprocess its artwork separately.
+
 
 
 **Maintenance > Fill missing covers** queues idle playable tracks without an

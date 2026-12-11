@@ -211,3 +211,20 @@ def test_upstream_cloudflare_524_defers_metadata_without_repeating_long_request(
     assert len(attempts) == 1, "Do not repeat a 125-second proxy timeout inline"
     assert error.value.retry_at >= clock[0] + 119
     assert db.one("SELECT next_at FROM api_clock WHERE host='musicbrainz.org'")["next_at"] >= error.value.retry_at
+
+
+def test_concurrent_cover_readers_do_not_reserve_during_retry_after(db, clock):
+    policy = HttpPolicy(db, due_slots=True)
+    request = requests.Request("GET", "https://coverartarchive.org/release/example/front-1200").prepare()
+    calls = []
+    def send(*args, **kwargs):
+        calls.append(clock[0])
+        return response(429, retry_after=600)
+    with pytest.raises(ApiDeferred):
+        policy.send(send, requests.Session(), request)
+    until = db.one("SELECT next_at FROM api_clock WHERE host='coverartarchive.org'")["next_at"]
+    for _ in range(4):
+        with pytest.raises(ApiDeferred, match="cooldown"):
+            policy.send(send, requests.Session(), request)
+    assert len(calls) == 1
+    assert db.one("SELECT next_at FROM api_clock WHERE host='coverartarchive.org'")["next_at"] == until

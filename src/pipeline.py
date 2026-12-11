@@ -79,6 +79,7 @@ class Pipeline:
         self.spotdl = SpotDLRuntime(store)
         self.album_manager = None  # installed by catalogue_routes
         self.audio_analysis = None  # independent inference, serial tag publication
+        self.artwork_preparation = None  # bounded cache-only readers while work() runs
         self.stopping = asyncio.Event()
         self.children: set[asyncio.Task] = set()
         self.job_tasks: dict[int, asyncio.Task] = {}
@@ -1230,6 +1231,25 @@ class Pipeline:
             raise ValueError("Unknown job type")
 
     async def work(self):
+        from artwork_bulk import RepairPreparation, REPAIR
+        from artwork_repair import quarantine_shared
+        from audio_analysis_publish import finish_file_mutation
+        preparation = RepairPreparation(self.store)
+        self.artwork_preparation = preparation
+        try:
+            # Existing queued repairs also benefit after an upgrade. Only
+            # libraries with an explicit repair already pending are cleaned.
+            for row in self.store.rows("SELECT DISTINCT j.user_id FROM jobs j WHERE "
+                    "j.state='PENDING' AND j.kind='track' AND j.cancel_requested=0 AND " + REPAIR):
+                _, warnings = await finish_file_mutation(quarantine_shared, self.store, row["user_id"])
+                for warning in warnings:
+                    self.store.event("WARNING", warning, user=row["user_id"])
+            await self._work(preparation)
+        finally:
+            await preparation.close()
+            self.artwork_preparation = None
+
+    async def _work(self, preparation):
         while not self.stopping.is_set():
             # When MusicBrainz is in a *provider* cooldown (>5 s), don't
             # repeatedly claim dozens of tracks only to defer them to the
@@ -1242,10 +1262,10 @@ class Pipeline:
             )
             pause_until = float(clock["next_at"]) if clock else 0.0
             skip_tracks = pause_until > time.time() + 5
-            job = self.store.claim(skip_tracks=skip_tracks)
+            job = self.store.claim(skip_tracks=skip_tracks, ready_artwork=preparation.prime())
             if not job:
                 sleep_for = (min(5.0, max(0.5, pause_until - time.time() - 4.0))
-                             if skip_tracks else 0.5)
+                             if skip_tracks and not preparation.tasks else 0.2 if preparation.tasks else 0.5)
                 await asyncio.sleep(sleep_for)
                 continue
             payload = json.loads(job["payload"])
@@ -1294,11 +1314,14 @@ class Pipeline:
                 self.store.fail_job(job, str(kind), str(exc))
             finally:
                 self.job_tasks.pop(job["id"], None)
+                preparation.discard(job["id"])
                 if job["kind"] == "sync":
                     interval = float(os.getenv("SYNC_INTERVAL_HOURS", "6"))
                     next_sync = time.time() + interval * 3600 if interval > 0 else 0
                     self.store.update("sources", job["target"], next_sync=next_sync)
-            await asyncio.sleep(1.1)
+            # HTTP requests already share provider clocks. Local repair
+            # publication needs no extra 1.1-second network pacing delay.
+            await asyncio.sleep(0 if payload.get("mode") == "artwork" and payload.get("repair_shared") else 1.1)
 
     async def update_downloader(self):
         try:
