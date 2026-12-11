@@ -457,3 +457,67 @@ def test_background_refresh_coalesces_and_shutdown_joins_its_thread(db, monkeypa
         finally:
             release.set()
     asyncio.run(scenario())
+
+def test_language_page_includes_one_owned_representative_and_exact_title_track(db, environment):
+    catalogue, _ = setup_catalogue(db)
+    review = LanguageReview(db, catalogue)
+    tid, path, _ = add_audio_track(db, environment)
+    other, other_path, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    guest, _, _ = add_audio_track(db, environment, str(uuid.uuid4()), user='guest')
+    for track_id, audio_path, name in [(tid, path, 'First artist'), (other, other_path, 'Second artist')]:
+        tags = OggOpus(audio_path)
+        tags['artist'] = [name]
+        tags.save()
+        db.execute("UPDATE assets SET source_url=? WHERE track_id=?",
+                   ('https://www.youtube.com/watch?v=' + track_id, track_id))
+    shared = proposal(db, [tid, other])
+    title = proposal(db, [other], kind='title', before='Track', after='English title')
+    rows = saved(review, [shared, title])
+    by_kind = {row['kind']: row for row in rows}
+    assert by_kind['artist']['track_count'] == 2
+    exact = by_kind['title']['track']
+    assert exact['title'] == 'Track' and exact['artist'] == 'Second artist'
+    assert exact['source_url'] == 'https://www.youtube.com/watch?v=' + other
+    assert exact['musicbrainz_url'] == 'https://musicbrainz.org/recording/' + db.owned('tracks', other, 'admin')['mbid']
+    assert exact['thumbnail_url'].startswith('/api/tracks/' + other + '/artwork/current/image?')
+    assert 'thumbnail=true' in exact['thumbnail_url'] and 'user_id=admin' in exact['thumbnail_url']
+    representative = by_kind['artist']['track']
+    assert representative['artist'] in ('First artist', 'Second artist')
+    assert (guest not in representative['thumbnail_url']
+            and guest not in representative['source_url'])
+    assert review.page('guest')['items'] == []
+    # Missing optional context must not hide a historical/failed decision.
+    db.execute("UPDATE tracks SET mbid=? WHERE id=?", (str(uuid.uuid4()), other))
+    row = review.page('admin', q='English title')['items'][0]
+    assert row['track'] is None
+
+
+def test_language_page_context_missing_file_and_unsafe_source(db, environment):
+    catalogue, _ = setup_catalogue(db)
+    review = LanguageReview(db, catalogue)
+    tid, path, _ = add_audio_track(db, environment)
+    db.execute("UPDATE assets SET source_url=? WHERE track_id=?", ('javascript:alert(1)', tid))
+    row = saved(review, [proposal(db, [tid])])[0]
+    assert row['track']['source_url'] is None
+    path.unlink()
+    context = review.page('admin')['items'][0]['track']
+    assert context['thumbnail_url'] is None and context['artist'] == ''
+    assert context['title'] == 'Track'
+
+def test_language_context_uses_current_origin_before_other_linked_origins(db, environment):
+    catalogue, _ = setup_catalogue(db)
+    review = LanguageReview(db, catalogue)
+    tid, _, _ = add_audio_track(db, environment)
+    now = '2026-01-01T00:00:00Z'
+    with db.db() as con:
+        for origin, key, downloaded in [('chosen', 'abcdefghijk', now), ('other', 'abcdefghij2', '2026-02-01T00:00:00Z')]:
+            con.execute("""INSERT INTO track_origins
+                (id,track_id,user_id,provider,media_key,url,title,first_seen_at,last_seen_at,last_download_at)
+                VALUES (?,?,'admin','youtube',?,?,'Track',?,?,?)""",
+                (origin, tid, key, 'https://www.youtube.com/watch?v=' + key, now, now, downloaded))
+        con.execute("UPDATE tracks SET current_origin_id=? WHERE id=?", ('chosen', tid))
+        con.execute("UPDATE assets SET source_url=? WHERE track_id=?", ('javascript:alert(1)', tid))
+    row = saved(review, [proposal(db, [tid])])[0]
+    assert row['track']['source_url'] == 'https://www.youtube.com/watch?v=abcdefghijk'
+    db.execute("UPDATE tracks SET current_origin_id=NULL WHERE id=?", (tid,))
+    assert review.page('admin')['items'][0]['track']['source_url'] == 'https://www.youtube.com/watch?v=abcdefghij2'

@@ -13,6 +13,8 @@ import math
 import threading
 import time
 import uuid
+from functools import lru_cache
+from urllib.parse import quote, urlencode, urlsplit
 
 from mutagen.oggopus import OggOpus
 from mutagen import MutagenError
@@ -34,6 +36,85 @@ class ScanChanged(ValueError):
 def file_version(path):
     stat = path.stat()
     return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@lru_cache(maxsize=1024)
+def _context_names(path, version):
+    """Read only display names; cache by the actual local file revision."""
+    audio = OggOpus(path)
+    title = next(iter(audio.get('title', [])), '')
+    artists = audio.get('artist') or audio.get('artists') or []
+    return title[:1000], '; '.join(artists)[:1000]
+
+
+def _external_source(url):
+    try:
+        parts = urlsplit(url or '')
+        if (parts.scheme in ('http', 'https') and parts.hostname
+                and not parts.username and not parts.password
+                and not any(ch.isspace() or ord(ch) < 32 for ch in url)):
+            return url
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _recording_url(mbid):
+    try:
+        return 'https://musicbrainz.org/recording/' + str(uuid.UUID(mbid))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _page_context(con, user_id, rows):
+    """One representative member per visible change, never the whole library.
+
+    Prefer a currently available, MusicBrainz-identified member. Historical
+    rows must not show a new recording that replaced the reviewed identity.
+    """
+    if not rows:
+        return {}
+    ids = [row['id'] for row in rows]
+    marks = ','.join('?' for _ in ids)
+    candidates = con.execute(f"""WITH ranked AS (
+        SELECT m.change_id,t.id,t.user_id,t.title,t.matched_title,t.mbid,t.file_path,
+            a.path AS asset_path,a.sha256 AS asset_sha,a.source_url AS asset_source_url,
+            o.url AS current_url, (
+                SELECT fallback.url FROM track_origins fallback
+                WHERE fallback.track_id=t.id AND fallback.user_id=t.user_id
+                ORDER BY fallback.last_download_at DESC,fallback.id LIMIT 1
+            ) AS fallback_url,
+            ROW_NUMBER() OVER (PARTITION BY m.change_id ORDER BY
+                (t.health='AVAILABLE' AND a.path=t.file_path) DESC,
+                (COALESCE(t.mbid,'')<>'') DESC,t.id) AS position
+        FROM language_change_members m
+        JOIN tracks t ON t.id=m.track_id AND t.user_id=m.user_id
+        LEFT JOIN assets a ON a.id=t.current_asset_id AND a.track_id=t.id AND a.state='CURRENT'
+        LEFT JOIN track_origins o ON o.id=t.current_origin_id AND o.track_id=t.id AND o.user_id=t.user_id
+        WHERE m.user_id=? AND m.change_id IN ({marks}) AND m.mbid IS t.mbid
+    ) SELECT * FROM ranked WHERE position=1""", (user_id, *ids)).fetchall()
+    result = {}
+    for track in candidates:
+        title = track['matched_title'] or track['title']
+        artist, thumbnail = '', None
+        try:
+            path = safe_path(track)
+            actual_title, artist = _context_names(str(path), file_version(path))
+            title = actual_title or title
+            query = urlencode({'user_id': user_id, 'thumbnail': 'true',
+                               'v': track['asset_sha'] or ''})
+            thumbnail = '/api/tracks/' + quote(track['id'], safe='') + '/artwork/current/image?' + query
+        except (OSError, ValueError, TypeError, EOFError, MutagenError):
+            pass  # Context is optional; a missing file cannot break the review.
+        result[track['change_id']] = {
+            'title': title[:1000], 'artist': artist,
+            'source_url': (_external_source(track['asset_source_url']) or
+                           _external_source(track['current_url']) or
+                           _external_source(track['fallback_url'])),
+            'musicbrainz_url': _recording_url(track['mbid']),
+            'thumbnail_url': thumbnail,
+        }
+    return result
 
 
 def encoded(value):
@@ -247,7 +328,8 @@ class LanguageReview:
                 track_count,status,error,updated_at,revision,present,current FROM language_changes WHERE '''
                 + where + ' AND status=? ORDER BY created_at,id LIMIT ? OFFSET ?',
                 [*args, status, page_size, (page - 1) * page_size]).fetchall()
-        return {'items': [dict(row) for row in rows], 'counts': counts, 'total': total,
+            context = _page_context(con, user_id, rows)
+        return {'items': [dict(row) | {'track': context.get(row['id'])} for row in rows], 'counts': counts, 'total': total,
                 'page': page, 'page_size': page_size, 'pages': pages, 'scan': self.scan_state(user_id)}
 
     def decide(self, user_id, change_id, revision, action):

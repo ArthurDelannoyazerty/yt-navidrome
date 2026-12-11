@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from mutagen import MutagenError
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from artwork import Artwork, FRAMINGS, MAX_BYTES, decode, embedded
@@ -69,11 +70,13 @@ def install_artwork_routes(app, store):
                      framing=data.framing, refresh=data.refresh)
 
     @app.get("/api/tracks/{track_id}/artwork/{candidate_id}/image")
-    def image(track_id: str, candidate_id: str, user_id: str, framing: str = "original"):
+    def image(track_id: str, candidate_id: str, user_id: str, framing: str = "original",
+              thumbnail: bool = False, v: str | None = None):
         if framing not in FRAMINGS:
             raise ValueError("Unknown image framing")
         track = store.owned("tracks", track_id, user_id)
         service = Artwork(store)
+        cache_control = "no-store"
         if candidate_id == "current":
             from common import LIBRARY
             asset = store.current_asset(track_id)
@@ -84,13 +87,26 @@ def install_artwork_routes(app, store):
                 content = embedded(path)
                 if not content:
                     return Response(status_code=204, headers={"Cache-Control": "no-store"})
-                output = io.BytesIO(); decode(content).save(output, "JPEG", quality=92)
+                picture = decode(content)
+                output = io.BytesIO()
+                if thumbnail:
+                    # Preserve the whole source image in a small square;
+                    # never transfer a full-resolution cover for a list row.
+                    picture = ImageOps.pad(picture, (96, 96), method=Image.Resampling.LANCZOS,
+                                           color=(24, 24, 24))
+                    picture.save(output, "JPEG", quality=72, optimize=True)
+                    stat = path.stat()
+                    if (v and v == asset["sha256"] and stat.st_size == asset["size_bytes"]
+                            and stat.st_mtime_ns == asset["mtime_ns"]):
+                        cache_control = "private, max-age=300"
+                else:
+                    picture.save(output, "JPEG", quality=92)
                 content = output.getvalue()
             except (MutagenError, ValueError, OSError):
                 return Response(status_code=204, headers={"Cache-Control": "no-store"})
         else:
             content = service.render(service.owned(candidate_id, track), framing)
-        return Response(content, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        return Response(content, media_type="image/jpeg", headers={"Cache-Control": cache_control, "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/tracks/{track_id}/artwork/upload")
     async def upload(track_id: str, request: Request, user_id: str,

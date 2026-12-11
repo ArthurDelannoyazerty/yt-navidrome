@@ -69,6 +69,42 @@ window.LanguageUI = (() => {
     target.textContent = scan.error || (scan.state === "failed" ? "Refresh failed. Try again." : ui.scanRunning
       ? "Refreshing list…" + (scan.total ? " " + number(scan.processed) + " / " + number(scan.total) : "") : "");
   }
+  function renderTrackContext(track, count) {
+    const context = el("div", null, "language-track-context");
+    if (Number(count) > 1) context.title = "Representative track";
+    const cover = el("div", null, "language-track-cover");
+    const placeholder = el("span", "—");
+    placeholder.setAttribute("aria-hidden", "true");
+    cover.append(placeholder);
+    if (typeof track.thumbnail_url === "string" &&
+        /^\/api\/tracks\/[^/]+\/artwork\/current\/image\?/.test(track.thumbnail_url)) {
+      const image = el("img");
+      image.alt = ""; image.width = 48; image.height = 48;
+      image.loading = "lazy"; image.decoding = "async";
+      image.addEventListener("error", () => { image.hidden = true; });
+      image.src = track.thumbnail_url;
+      cover.append(image);
+    }
+    const info = el("div", null, "language-track-info");
+    const name = el("div", null, "language-track-name");
+    for (const [value, cls] of [[track.title, "language-track-title"], [track.artist, "language-track-artist"]]) {
+      if (!value) continue;
+      const line = el("div", value, cls);
+      line.title = line.textContent;
+      name.append(line);
+    }
+    info.append(name);
+    const links = el("div", null, "language-track-links");
+    for (const [label, url] of [["Source", track.source_url], ["MusicBrainz", track.musicbrainz_url]]) {
+      if (typeof url !== "string" || !/^https?:\/\/[^\s]+$/i.test(url)) continue;
+      const link = el("a", label);
+      link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
+      links.append(link);
+    }
+    if (links.children.length) info.append(links);
+    context.append(cover, info);
+    return context;
+  }
   function renderChange(item) {
     const row = el("article", null, "language-change-row");
     row.setAttribute("role", "listitem"); row.dataset.changeId = item.id;
@@ -99,7 +135,10 @@ window.LanguageUI = (() => {
     } else if (available && itemStatus === "not_approved") action("Approve", "approve");
     else if (available && itemStatus === "failed") action("Retry", "retry");
     ui.buttons.set(item.id, buttons);
-    row.append(meta, diff, actions);
+    const details = el("div", null, "language-change-details");
+    details.append(diff);
+    if (item.track) details.append(renderTrackContext(item.track, item.track_count));
+    row.append(meta, details, actions);
     if (item.error) row.append(el("p", item.error, "language-change-error error-text"));
     return row;
   }
