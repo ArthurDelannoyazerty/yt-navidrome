@@ -205,3 +205,30 @@ test("revisiting Language retains a URL matching its selected status and page", 
   assert.equal(route.q, "Album"); assert.equal(route.page, 2); assert.equal(route.pageSize, 25);
   b.ui.leave();
 });
+
+test("Language shows a compact representative cover, artist and safe external links", async () => {
+  const b = harness();
+  const track = {title:"Theme", artist:"Yasunori Nishiki",
+    thumbnail_url:"/api/tracks/track-1/artwork/current/image?user_id=admin&thumbnail=true",
+    source_url:"https://www.youtube.com/watch?v=abcdefghijk",
+    musicbrainz_url:"https://musicbrainz.org/recording/11111111-1111-4111-8111-111111111111"};
+  await loaded(b, data([item("with-context", {track}), item("unsafe", {track:{...track,
+    thumbnail_url:"https://example.com/huge.jpg", source_url:"javascript:alert(1)", musicbrainz_url:null}})]));
+  const rows = b.get("languageChangesList").children;
+  const context = rows[0].children[1].children[1];
+  assert.match(text(context), /Theme.*Yasunori Nishiki.*Source.*MusicBrainz/);
+  const image = context.children[0].children[1];
+  assert.equal(image.src, track.thumbnail_url);
+  assert.equal(image.width, 48); assert.equal(image.height, 48); assert.equal(image.loading, "lazy");
+  image.listeners.error();
+  assert.equal(image.hidden, true);
+  const links = context.children[1].children[1].children;
+  assert.deepEqual(links.map(x=>x.href), [track.source_url, track.musicbrainz_url]);
+  assert.ok(links.every(x=>x.target === "_blank" && x.rel === "noopener noreferrer"));
+  const unsafe = rows[1].children[1].children[1];
+  assert.equal(unsafe.children[0].children.length, 1);
+  assert.equal(unsafe.children[1].children.length, 1);
+  assert.equal(buttons(rows[0]).length, 2);
+  assert.equal(b.requests.length, 1);
+  b.ui.leave();
+});

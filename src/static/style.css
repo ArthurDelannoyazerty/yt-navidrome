@@ -412,6 +412,17 @@ figcaption { font-size: 12px; color: var(--muted); padding-top: 12px; }
 .language-change-meta span { color: var(--muted); font-size: 12px; }
 .language-change-diff { display: grid; grid-template-columns: minmax(0,1fr) 20px minmax(0,1fr);
   align-items: center; gap: 12px; overflow-wrap: anywhere; font-size: 14px; }
+.language-change-details { min-width: 0; display: grid; gap: 8px; }
+.language-track-context { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.language-track-cover { position: relative; flex: 0 0 48px; width: 48px; height: 48px;
+  overflow: hidden; border-radius: 4px; background: var(--secondary);
+  color: var(--muted); display: grid; place-items: center; }
+.language-track-cover img { position: absolute; inset: 0; width: 48px; height: 48px;
+  object-fit: cover; }
+.language-track-cover img[hidden] { display: none; }
+.language-track-info { min-width: 0; display: grid; gap: 4px; }
+.language-track-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.language-track-links { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; }
 .language-change-before { color: var(--muted); }
 .language-change-arrow { color: var(--muted); text-align: center; }
 .language-change-actions { display: flex; flex-wrap: wrap; justify-content: flex-end;

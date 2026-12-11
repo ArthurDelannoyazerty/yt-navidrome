@@ -300,3 +300,28 @@ def test_automatic_capture_skips_out_of_bounds_cover(db, audio, monkeypatch, siz
     monkeypatch.setattr(service, "collect", lambda *args, **kwargs: [])
     result = service.apply(track, path)
     assert result["candidate_id"] == valid["id"]
+
+def test_current_thumbnail_is_small_square_owned_and_read_only(db, audio, monkeypatch):
+    track, _, path = audio
+    service = Artwork(db)
+    candidate = service.cache(track, picture((1280, 720)), "upload", "Wide")
+    monkeypatch.setattr(service, "collect", lambda *a, **k: [])
+    service.apply(track, path, selection=candidate["id"])
+    stat = path.stat()
+    digest = sha256_file(path)
+    db.update("assets", track["current_asset_id"], sha256=digest,
+              size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    before = path.read_bytes()
+    with TestClient(create_app(db, start_workers=False)) as client:
+        url = f"/api/tracks/{track['id']}/artwork/current/image"
+        response = client.get(url, params={"user_id": "admin", "thumbnail": "true", "v": digest})
+        assert response.status_code == 200 and response.headers["content-type"] == "image/jpeg"
+        assert Image.open(io.BytesIO(response.content)).size == (96, 96)
+        assert len(response.content) < 12000
+        assert response.headers["cache-control"] == "private, max-age=300"
+        full = client.get(url, params={"user_id": "admin"})
+        assert Image.open(io.BytesIO(full.content)).size != (96, 96)
+        assert len(full.content) > len(response.content)
+        assert full.headers["cache-control"] == "no-store"
+        assert client.get(url, params={"user_id": "guest", "thumbnail": "true"}).status_code == 404
+    assert path.read_bytes() == before

@@ -976,6 +976,13 @@ test("real browser: Language reviews shared names one by one without a canary or
     {id:"album-one", kind:"album", before:"原題", after:"English album", track_count:12, status:"waiting", revision:"v2"},
     {id:"title-one", kind:"title", before:"踊子プリムロゼのテーマ", after:"Primrose, the Dancer", track_count:1, status:"waiting", revision:"v3"},
   ];
+  for (const item of data.languageChanges) item.track = {
+    title: "Representative track " + item.id,
+    artist: "Composer",
+    thumbnail_url: "/api/tracks/track-1/artwork/current/image?user_id=admin&thumbnail=true",
+    source_url: "https://www.youtube.com/watch?v=abcdefghijk",
+    musicbrainz_url: "https://musicbrainz.org/recording/11111111-1111-4111-8111-111111111111",
+  };
   const origin = await fixtureServer(t, data);
   await chrome.send("Emulation.setDeviceMetricsOverride", {width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await chrome.send("Page.navigate", {url:origin + "/libraries/admin/catalogue/language"});
@@ -985,6 +992,12 @@ test("real browser: Language reviews shared names one by one without a canary or
   assert.match(await chrome.evaluate("document.querySelector('[data-change-id=artist-one]').textContent"), /Artist42 tracks.*西木康智.*Yasunori Nishiki/);
   assert.match(await chrome.evaluate("document.querySelector('[data-change-id=album-one]').textContent"), /Album12 tracks/);
   assert.match(await chrome.evaluate("document.querySelector('[data-change-id=title-one]').textContent"), /Title1 track/);
+  assert.match(await chrome.evaluate("document.querySelector('[data-change-id=title-one] .language-track-name').textContent"), /Representative track title-one.*Composer/);
+  assert.deepEqual(await chrome.evaluate(`Array.from(document.querySelectorAll('[data-change-id=artist-one] .language-track-links a')).map(a=>[a.textContent,a.href,a.target])`), [
+    ["Source","https://www.youtube.com/watch?v=abcdefghijk","_blank"],
+    ["MusicBrainz","https://musicbrainz.org/recording/11111111-1111-4111-8111-111111111111","_blank"]
+  ]);
+  assert.equal(await chrome.evaluate("Array.from(document.querySelectorAll('.language-track-cover')).every(el=>el.offsetWidth===48 && el.offsetHeight===48)"), true);
   assert.equal(await chrome.evaluate("document.querySelectorAll('#catalogueLanguagePanel input[type=checkbox],#languageCanary,#languageBulk,#languageChangeAll,#languageScope,#languageVerify').length"), 0);
   assert.equal(data.writes.filter(x => x.path.endsWith('/decision')).length, 0);
   assert.ok(data.writes.some(x => x.path === "/api/catalogue/language-changes/refresh" && x.body.user_id === "admin"));
