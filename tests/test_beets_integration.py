@@ -196,6 +196,35 @@ with patch("requests.sessions.Session.send", no_network):
     assert not b.find_existing(track).get_album().artpath
     assert legacy_cover.read_bytes() == old_art, "Do not delete an existing sidecar during approval"
 
+    # A second unrelated release shares the audio directory but not its art.
+    first_album, first_track, first_cover = fixture_album, fixture_track, cover
+    fixture_track = TrackInfo(title="Other song", artists=["Other artist"],
+        track_id="33333333-3333-4333-8333-333333333333",
+        data_source="MusicBrainz", index=1, medium=1, medium_index=1)
+    fixture_album = AlbumInfo(tracks=[fixture_track], album="Other release",
+        artists=["Other artist"], album_id="44444444-4444-4444-8444-444444444444",
+        data_source="MusicBrainz")
+    cover = path.with_name("other-cover-" + user + ".jpg")
+    Image.new("RGB", (64, 64), (10, 180, 90)).save(cover)
+    other_track = {**track, "id": "other-" + user, "title": "Other song",
+                   "beets_id": None, "file_path": None}
+    b.store.execute("""INSERT INTO tracks(id,user_id,title,discovery_basis,created_at,updated_at)
+        VALUES (?,?,?,'first_seen','2026-01-01','2026-01-01')""",
+        (other_track["id"], user, other_track["title"]))
+    other_input = path.with_name("other-audio-" + user + ".opus")
+    copyfile(final, other_input)
+    other_result = b.finalize(other_track, other_input,
+        {"mbid": fixture_track.track_id, "tags": fixture_track.item_data},
+        operation="other-approval", overrides={"release_id": fixture_album.album_id})
+    other_path = Path(other_result["file_path"])
+    assert other_path.parent == final.parent and other_path != final
+    assert embedded(other_path) and embedded(other_path) != expected_cover
+    assert embedded(final) == expected_cover
+    assert fetched == [first_album.album_id, fixture_album.album_id]
+    assert not b.find_existing(other_track).get_album().artpath
+    assert legacy_cover.read_bytes() == old_art
+    fixture_album, fixture_track, cover = first_album, first_track, first_cover
+
     # Library-wide language pass only touches a staged copy; no audio
     # download, identity reassignment, or random album selection.
     track["mbid"] = fixture_track.track_id

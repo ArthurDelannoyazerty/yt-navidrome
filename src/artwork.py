@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+from mutagen import MutagenError
 from mutagen.flac import Picture
 from mutagen.oggopus import OggOpus
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
@@ -401,7 +402,14 @@ class Artwork:
                     current_candidate = self.owned(previous["candidate_id"], track)
                 except LookupError:
                     pass
-            suspect = self.legacy_collision(current_candidate)
+            def matches_current(candidate):
+                try:
+                    return bool(candidate) and embedded(path) == self.render(candidate, previous["framing"])
+                except (OSError, ValueError, MutagenError):
+                    return False
+            # A historical duplicate alone does not establish that the current
+            # file still carries it. Require matching published image bytes.
+            suspect = repair_shared and self.legacy_collision(current_candidate) and matches_current(current_candidate)
             if not source_reset and not repair_shared:
                 origin = self.store.one("SELECT * FROM track_origins WHERE id=?", (track.get("artwork_origin_id"),)) if track.get("artwork_split") else None
                 self.capture(track, path, origin=origin)
@@ -467,7 +475,7 @@ class Artwork:
             messages.append("No usable cover found. The current image, if any, was retained; manual upload is available.")
             # Keep provenance for unchanged old images so a later repair can
             # still identify them. Never relabel an unverified legacy image.
-            if previous and previous["mode"] == "auto" and not source_reset:
+            if previous and previous["mode"] == "auto" and not source_reset and matches_current(current_candidate):
                 return {"candidate_id": previous["candidate_id"], "mode": "auto",
                         "framing": previous["framing"], "warnings": messages}
         return {"candidate_id": chosen["id"] if chosen else None, "mode": mode, "framing": framing, "warnings": messages}

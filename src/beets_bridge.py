@@ -50,6 +50,7 @@ class Bridge:
         # The flat music directory is not an album artwork directory. Enforce
         # exact remote release lookup even with a custom beets config.
         config["fetchart"]["sources"] = [{"coverart": "release"}]
+        config["fetchart"]["maxwidth"] = 1200
         config["fetchart"]["auto"] = False
         config["embedart"]["auto"] = False
         plugins.load_plugins()

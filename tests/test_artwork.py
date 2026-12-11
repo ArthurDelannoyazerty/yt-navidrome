@@ -452,3 +452,49 @@ def test_shared_repair_action_backs_up_only_registered_sidecars_and_protects_pin
         assert repeated["queued"] == 0 and repeated["backups"] == []
     assert db.owned("tracks", second, "admin")["operation_state"] == "IDLE"
     assert db.owned("tracks", guest, "guest")["operation_state"] == "IDLE"
+
+
+def test_shared_repair_worker_uses_linked_source_fallback_for_actual_collision(db, audio, environment, monkeypatch):
+    import uuid
+    from test_catalogue_album import add_audio_track
+    track, origin, path = audio
+    db.update("tracks", track["id"], mbid=str(uuid.uuid4()), release_id=str(uuid.uuid4()))
+    track = db.owned("tracks", track["id"], "admin")
+    other_id, other_path, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    other = db.owned("tracks", other_id, "admin")
+    service = Artwork(db)
+    shared = picture(color=(180, 20, 20))
+    legacy = service.cache(track, shared, "coverart", "Legacy", release=track["release_id"])
+    other_legacy = service.cache(other, shared, "coverart", "Legacy", release=other["release_id"])
+    assert service.legacy_collision(legacy) and legacy["digest"] == other_legacy["digest"]
+    applied = service.apply(track, path, selection=legacy["id"])
+    with db.db() as con:
+        service.record(con, track, {**applied, "mode": "auto"})
+    fallback = service.cache(track, picture(color=(20, 140, 180)), "youtube", "Source", origin=origin)
+    stat = path.stat()
+    db.update("assets", track["current_asset_id"], sha256=sha256_file(path), size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    before, other_before = packets(path), other_path.read_bytes()
+    queue(db, track["id"], "admin", token(db, track), repair_shared=True)
+    job = db.claim()
+    pipeline = Pipeline(db)
+    calls = []
+    async def bridge(job, track, directory, mode, **kwargs):
+        calls.append(mode)
+        if mode == "artwork":
+            assert kwargs["repair_shared"]
+            return service.apply(track, kwargs["path"], repair_shared=True, release_fetcher=lambda _: None)
+        assert mode == "refresh"
+        return {"beets_id": 1}
+    monkeypatch.setattr(pipeline, "bridge", bridge)
+    monkeypatch.setattr(service, "collect", lambda *a, **k: pytest.fail("Use the existing linked source candidate"))
+    asyncio.run(pipeline.process_track(job))
+    db.finish_job(job["id"])
+    assert calls == ["artwork", "refresh"]
+    assert service.preference(track)["candidate_id"] == fallback["id"]
+    assert embedded(path) == service.render(fallback)
+    assert packets(path) == before and other_path.read_bytes() == other_before
+    final = db.owned("tracks", track["id"], "admin")
+    assert final["file_path"] == track["file_path"] and final["mbid"] == track["mbid"]
+    assert final["release_id"] == track["release_id"] and final["operation_state"] == "IDLE"
+    assert db.current_asset(track["id"])["sha256"] == sha256_file(path)
+    assert db.operation_receipt(json.loads(job["payload"])["operation"])["finalized_at"]
