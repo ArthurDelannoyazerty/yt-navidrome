@@ -993,6 +993,7 @@ test("real browser: Language reviews shared names one by one without a canary or
   assert.match(await chrome.evaluate("document.querySelector('[data-change-id=album-one]').textContent"), /Album12 tracks/);
   assert.match(await chrome.evaluate("document.querySelector('[data-change-id=title-one]').textContent"), /Title1 track/);
   assert.match(await chrome.evaluate("document.querySelector('[data-change-id=title-one] .language-track-name').textContent"), /Representative track title-one.*Composer/);
+  assert.equal(await chrome.evaluate("document.querySelector('[data-change-id=title-one] .language-track-artist').textContent"), "Composer");
   assert.deepEqual(await chrome.evaluate(`Array.from(document.querySelectorAll('[data-change-id=artist-one] .language-track-links a')).map(a=>[a.textContent,a.href,a.target])`), [
     ["Source","https://www.youtube.com/watch?v=abcdefghijk","_blank"],
     ["MusicBrainz","https://musicbrainz.org/recording/11111111-1111-4111-8111-111111111111","_blank"]

@@ -217,6 +217,7 @@ test("Language shows a compact representative cover, artist and safe external li
   const rows = b.get("languageChangesList").children;
   const context = rows[0].children[1].children[1];
   assert.match(text(context), /Theme.*Yasunori Nishiki.*Source.*MusicBrainz/);
+  assert.equal(context.children[1].children[0].children[1].textContent, "Yasunori Nishiki");
   const image = context.children[0].children[1];
   assert.equal(image.src, track.thumbnail_url);
   assert.equal(image.width, 48); assert.equal(image.height, 48); assert.equal(image.loading, "lazy");

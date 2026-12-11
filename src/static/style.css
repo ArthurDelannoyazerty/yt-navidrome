@@ -420,8 +420,10 @@ figcaption { font-size: 12px; color: var(--muted); padding-top: 12px; }
 .language-track-cover img { position: absolute; inset: 0; width: 48px; height: 48px;
   object-fit: cover; }
 .language-track-cover img[hidden] { display: none; }
-.language-track-info { min-width: 0; display: grid; gap: 4px; }
-.language-track-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.language-track-info { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.language-track-name { min-width: 0; font-size: 13px; line-height: 1.25; }
+.language-track-title, .language-track-artist { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.language-track-artist { color: var(--muted); }
 .language-track-links { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; }
 .language-change-before { color: var(--muted); }
 .language-change-arrow { color: var(--muted); text-align: center; }

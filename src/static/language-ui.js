@@ -86,8 +86,13 @@ window.LanguageUI = (() => {
       cover.append(image);
     }
     const info = el("div", null, "language-track-info");
-    const name = el("div", [track.title, track.artist].filter(Boolean).join(" · "), "language-track-name");
-    name.title = name.textContent;
+    const name = el("div", null, "language-track-name");
+    for (const [value, cls] of [[track.title, "language-track-title"], [track.artist, "language-track-artist"]]) {
+      if (!value) continue;
+      const line = el("div", value, cls);
+      line.title = line.textContent;
+      name.append(line);
+    }
     info.append(name);
     const links = el("div", null, "language-track-links");
     for (const [label, url] of [["Source", track.source_url], ["MusicBrainz", track.musicbrainz_url]]) {

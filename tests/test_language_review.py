@@ -503,3 +503,21 @@ def test_language_page_context_missing_file_and_unsafe_source(db, environment):
     context = review.page('admin')['items'][0]['track']
     assert context['thumbnail_url'] is None and context['artist'] == ''
     assert context['title'] == 'Track'
+
+def test_language_context_uses_current_origin_before_other_linked_origins(db, environment):
+    catalogue, _ = setup_catalogue(db)
+    review = LanguageReview(db, catalogue)
+    tid, _, _ = add_audio_track(db, environment)
+    now = '2026-01-01T00:00:00Z'
+    with db.db() as con:
+        for origin, key, downloaded in [('chosen', 'abcdefghijk', now), ('other', 'abcdefghij2', '2026-02-01T00:00:00Z')]:
+            con.execute("""INSERT INTO track_origins
+                (id,track_id,user_id,provider,media_key,url,title,first_seen_at,last_seen_at,last_download_at)
+                VALUES (?,?,'admin','youtube',?,?,'Track',?,?,?)""",
+                (origin, tid, key, 'https://www.youtube.com/watch?v=' + key, now, now, downloaded))
+        con.execute("UPDATE tracks SET current_origin_id=? WHERE id=?", ('chosen', tid))
+        con.execute("UPDATE assets SET source_url=? WHERE track_id=?", ('javascript:alert(1)', tid))
+    row = saved(review, [proposal(db, [tid])])[0]
+    assert row['track']['source_url'] == 'https://www.youtube.com/watch?v=abcdefghijk'
+    db.execute("UPDATE tracks SET current_origin_id=NULL WHERE id=?", (tid,))
+    assert review.page('admin')['items'][0]['track']['source_url'] == 'https://www.youtube.com/watch?v=abcdefghij2'

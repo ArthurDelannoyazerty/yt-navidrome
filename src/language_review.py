@@ -78,18 +78,19 @@ def _page_context(con, user_id, rows):
     marks = ','.join('?' for _ in ids)
     candidates = con.execute(f"""WITH ranked AS (
         SELECT m.change_id,t.id,t.user_id,t.title,t.matched_title,t.mbid,t.file_path,
-            a.path AS asset_path,a.sha256 AS asset_sha,
-            COALESCE(NULLIF(a.source_url,''), (
-                SELECT o.url FROM track_origins o
-                WHERE o.track_id=t.id AND o.user_id=t.user_id
-                ORDER BY (o.id=t.current_origin_id) DESC,o.last_download_at DESC,o.id LIMIT 1
-            )) AS source_url,
+            a.path AS asset_path,a.sha256 AS asset_sha,a.source_url AS asset_source_url,
+            o.url AS current_url, (
+                SELECT fallback.url FROM track_origins fallback
+                WHERE fallback.track_id=t.id AND fallback.user_id=t.user_id
+                ORDER BY fallback.last_download_at DESC,fallback.id LIMIT 1
+            ) AS fallback_url,
             ROW_NUMBER() OVER (PARTITION BY m.change_id ORDER BY
                 (t.health='AVAILABLE' AND a.path=t.file_path) DESC,
                 (COALESCE(t.mbid,'')<>'') DESC,t.id) AS position
         FROM language_change_members m
         JOIN tracks t ON t.id=m.track_id AND t.user_id=m.user_id
         LEFT JOIN assets a ON a.id=t.current_asset_id AND a.track_id=t.id AND a.state='CURRENT'
+        LEFT JOIN track_origins o ON o.id=t.current_origin_id AND o.track_id=t.id AND o.user_id=t.user_id
         WHERE m.user_id=? AND m.change_id IN ({marks}) AND m.mbid IS t.mbid
     ) SELECT * FROM ranked WHERE position=1""", (user_id, *ids)).fetchall()
     result = {}
@@ -107,7 +108,9 @@ def _page_context(con, user_id, rows):
             pass  # Context is optional; a missing file cannot break the review.
         result[track['change_id']] = {
             'title': title[:1000], 'artist': artist,
-            'source_url': _external_source(track['source_url']),
+            'source_url': (_external_source(track['asset_source_url']) or
+                           _external_source(track['current_url']) or
+                           _external_source(track['fallback_url'])),
             'musicbrainz_url': _recording_url(track['mbid']),
             'thumbnail_url': thumbnail,
         }
