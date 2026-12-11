@@ -44,6 +44,7 @@ def context(store, track_id, user):
             continue
         seen.add(candidate["digest"])
         items.append({key: candidate[key] for key in ("id", "label", "source_type", "width", "height")} | {
+            "label": "Legacy album cover (unverified)" if candidate["source_type"] == "coverart" else candidate["label"],
             "selected": selected, "recommended_framing": "trim" if candidate["crop"] else "original",
             "source_url": origins.get(candidate["origin_id"]),
             "explanation": "Uniform border trimmed; original retained" if candidate["crop"] else "Original proportions; ranked by shape, resolution and sharpness",
@@ -124,6 +125,11 @@ def install_artwork_routes(app, store):
                 raise ValueError("Track changed; reopen artwork before uploading")
         candidate = Artwork(store).cache(track, bytes(content), "upload", filename)
         return {"candidate_id": candidate["id"], "message": "Image uploaded for preview. Choose Use this image to apply it."}
+
+    @app.post("/api/artwork/repair-shared")
+    def repair_shared(data: LibraryInput):
+        from artwork_repair import repair_library
+        return repair_library(store, data.user_id)
 
     @app.post("/api/artwork/fill-missing")
     def fill_missing(data: LibraryInput):

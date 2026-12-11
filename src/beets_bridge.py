@@ -47,6 +47,12 @@ class Bridge:
         config["directory"] = str(directory)
         config["library"] = str(dbdir / "library.db")
         config["statefile"] = str(dbdir / "state.pickle")
+        # The flat music directory is not an album artwork directory. Enforce
+        # exact remote release lookup even with a custom beets config.
+        config["fetchart"]["sources"] = [{"coverart": "release"}]
+        config["fetchart"]["maxwidth"] = 1200
+        config["fetchart"]["auto"] = False
+        config["embedart"]["auto"] = False
         plugins.load_plugins()
         self.plugins = {plugin.name: plugin for plugin in plugins.find_plugins()}
         expected = set(config["plugins"].as_str_seq())
@@ -112,6 +118,7 @@ class Bridge:
             raise ValueError(
                 "Refusing to delete a beets item outside this user's library"
             )
+        self.detach_album_art(item.get_album())
         item.remove(delete=delete_file and candidate.is_file(), with_album=True)
         return {"removed": True}
 
@@ -513,11 +520,36 @@ class Bridge:
             item.add(self.lib)
         return self.result(item)
 
+    def fetch_release_cover(self, release):
+        """Fetch exact-release CAA bytes, never reuse album.artpath."""
+        from artwork import MAX_BYTES
+        target = SimpleNamespace(mb_albumid=release, mb_releasegroupid="",
+                                 album=release, albumartist="")
+        candidate = self.plugins["fetchart"].art_for_album(target, [], local_only=False)
+        if not candidate or not candidate.path:
+            return None
+        # The enforced CAA source returns a temporary download. Never use an
+        # existing Beets artpath or look at files in the published library.
+        path = Path(os.fsdecode(candidate.path))
+        if path.resolve().is_relative_to(self.directory):
+            raise ValueError("Refusing shared library artwork as a release cover")
+        try:
+            with path.open("rb") as stream:
+                return stream.read(MAX_BYTES + 1)
+        finally:
+            path.unlink(missing_ok=True)
+
+    @staticmethod
+    def detach_album_art(album):
+        """Old album rows may reference the same shared sidecar. Retain bytes."""
+        if album and album.artpath:
+            album.artpath = None
+            album.store(inherit=False)
+
     def finalize(self, track, path, selected, *, mode="apply", overrides=None,
                  operation=None):
         from beets.dbcore.query import MatchQuery
         from beets.library import Item
-        from beetsplug._utils import art
 
         overrides = overrides or {}
         existing = self.find_existing(track)
@@ -673,28 +705,11 @@ class Bridge:
                 warnings.append(f"{label}: {exc}")
                 print(f"ERROR {label}: {exc}", file=sys.stderr)
 
-        def artwork():
-            if not album:
-                return
-            fetcher = self.plugins["fetchart"]
-            if not album.artpath or not Path(os.fsdecode(album.artpath)).is_file():
-                candidate = fetcher.art_for_album(album, [], local_only=False)
-                if candidate and candidate.path:
-                    album.set_art(candidate.path)
-                    album.store()
-            if album.artpath:
-                art.embed_item(
-                    self.plugins["embedart"]._log,
-                    item,
-                    album.artpath,
-                    0,
-                    None,
-                    0,
-                    False,
-                )
+        # Clear the old album's reference without deleting any shared file.
+        # All new covers live in the independent release cache and Opus tags.
+        self.detach_album_art(album)
 
         if not source_reset:
-            optional("Artwork", artwork)
             optional("Lyrics", lambda: self.plugins["lyrics"].add_item_lyrics(item, True))
         # Beets/MediaFile may emit empty identity fields while writing a reused
         # item. A source reset has an explicit allowlist, so enforce it after the
@@ -711,11 +726,8 @@ class Bridge:
         artwork_track = {**track, "id": track.get("artwork_track_id", track["id"]),
                          "mbid": item.mb_trackid or None, "release_id": item.mb_albumid or None}
         try:
-            if album and not source_reset:
-                origin = self.store.one("SELECT * FROM track_origins WHERE id=? AND user_id=?",
-                                        (track.get("artwork_origin_id"), track["user_id"]))
-                service.capture(artwork_track, final_path, source_type="coverart", origin=origin)
-            artwork_result = service.apply(artwork_track, final_path, source_reset=source_reset)
+            artwork_result = service.apply(artwork_track, final_path, source_reset=source_reset,
+                                           release_fetcher=self.fetch_release_cover)
             warnings.extend(artwork_result.get("warnings", []))
         except Exception as exc:
             preference = service.preference(artwork_track)
@@ -781,7 +793,8 @@ def main(request):
     if mode == "artwork":
         from artwork import Artwork
         return Artwork(bridge.store).apply(track, path, selection=request.get("selection"),
-            framing=request.get("framing", "original"), refresh=bool(request.get("refresh")))
+            framing=request.get("framing", "original"), refresh=bool(request.get("refresh")),
+            release_fetcher=bridge.fetch_release_cover, repair_shared=bool(request.get("repair_shared")))
     if mode == "source_links":
         bridge.write_discovery_tags(path, track.get("discovered_at"), bridge.source_urls(track))
         return {}

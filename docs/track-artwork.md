@@ -6,7 +6,7 @@ artist-name management is introduced.
 
 ## Use
 
-New approvals, including Original source, prefer suitable album/existing artwork
+New approvals, including Original source, prefer verified release/existing artwork
 and fall back to the best cached or available YouTube thumbnail across associated
 videos. Original source clears stale identity-dependent pictures, but a manually
 pinned image is an explicit user choice and is reapplied. A newly merged video
@@ -27,6 +27,37 @@ The uncropped, normalized image remains cached. Images are never stretched and
 no shared cover.jpg is written into folders holding unrelated songs.
 
 ## Existing library
+
+### Repair legacy shared covers
+
+The permanent audio/<track-id>.opus layout is intentionally flat. Previous
+versions of this adapter used Beets album.set_art(), whose default destination
+was audio/cover.jpg. Multiple unrelated album rows could reference that same
+file, causing both Navidrome folder-art overrides and incorrectly embedded
+artwork. The adapter now fetches only exact MusicBrainz release artwork through
+Cover Art Archive; it never consults Beets album.artpath, never writes an
+album sidecar into the music directory, and detaches old Beets art references
+without deleting their files. Verified artwork is stored in the content-addressed
+state cache with an exact-release index under artwork/releases/; unavailable
+releases have a 15-minute retry TTL, not a permanent negative cache. The
+recording/release IDs, audio packets and permanent filenames are unchanged.
+
+After upgrading, run **Maintenance > Repair shared covers** once for each
+library. This moves only Beets-registered audio/cover.{jpg,jpeg,png,webp} files
+into recoverable artwork/legacy-shared/<user>/ state backups (no unrelated
+folder art is removed) and queues idle tracks with legacy automatic album art
+or unverified release artwork. Manually pinned covers and verified/source
+covers are skipped. The repair never recaptures a potentially incorrect image
+as new evidence. It prefers a verified exact-release cover. Where a legacy
+image digest is shared by different release IDs, a linked source-video cover
+can be used if the release has no art. A shared digest is only a suspicion:
+if there is no independent replacement, the old bytes stay intact and Activity
+reports a warning. Re-run the action for busy tracks or unresolved cases.
+The old candidates remain available for explicit manual selection. Repair jobs
+use the normal durable artwork publication path with lower queue priority than
+interactive operations. No Navidrome configuration is modified; rescan and
+refresh Navidrome artwork after the repair.
+
 
 **Maintenance > Fill missing covers** queues idle playable tracks without an
 embedded picture, retaining existing covers and manual choices. Busy/pending

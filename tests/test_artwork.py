@@ -325,3 +325,176 @@ def test_current_thumbnail_is_small_square_owned_and_read_only(db, audio, monkey
         assert full.headers["cache-control"] == "no-store"
         assert client.get(url, params={"user_id": "guest", "thumbnail": "true"}).status_code == 404
     assert path.read_bytes() == before
+
+
+def test_release_cache_is_exact_and_reused_across_recordings(db, environment):
+    import uuid
+    from artwork import RELEASE_COVER
+    from test_catalogue_album import add_audio_track
+    service = Artwork(db)
+    tids = [add_audio_track(db, environment, str(uuid.uuid4()))[0] for _ in range(3)]
+    releases = [str(uuid.uuid4()), str(uuid.uuid4())]
+    colors = {releases[0]: picture((600, 600), (200, 30, 30)),
+              releases[1]: picture((600, 600), (30, 180, 90))}
+    fetched = []
+    def fetch(release):
+        fetched.append(release)
+        return colors[release]
+    candidates = []
+    for tid, release in zip(tids, (releases[0], releases[1], releases[0])):
+        track = {**db.owned("tracks", tid, "admin"), "release_id": release}
+        candidates.append(service.release_candidate(track, fetch))
+    assert fetched == releases
+    assert candidates[0]["digest"] == candidates[2]["digest"] != candidates[1]["digest"]
+    assert candidates[0]["id"] != candidates[2]["id"]
+    assert all(c["source_type"] == RELEASE_COVER and c["recording_id"] is None for c in candidates)
+    assert not list(environment[1].rglob("cover.*"))
+    # Corrupted content must never be treated as a verified release cache hit.
+    service.path(candidates[0]["digest"]).write_bytes(b"corrupt")
+    track = {**db.owned("tracks", tids[0], "admin"), "release_id": releases[0]}
+    assert service.release_candidate(track, fetch)["digest"] == candidates[0]["digest"]
+    assert fetched == releases + [releases[0]]
+
+
+def test_repair_replaces_legacy_cover_without_reusing_it_or_touching_audio(db, environment, monkeypatch):
+    import uuid
+    from artwork import RELEASE_COVER
+    from test_catalogue_album import add_audio_track
+    service = Artwork(db)
+    tid, path, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    track = db.owned("tracks", tid, "admin")
+    wrong = service.cache(track, picture(color=(200, 20, 20)), "coverart", "Legacy", release=track["release_id"])
+    applied = service.apply(track, path, selection=wrong["id"])
+    with db.db() as con:
+        service.record(con, track, {**applied, "mode": "auto"})
+    before = packets(path)
+    tags = dict(OggOpus(path))
+    candidates_before = {c["id"] for c in service.candidates(track)}
+    def no_capture(*a, **k):
+        raise AssertionError("A repair must never recapture the suspect embedded cover")
+    monkeypatch.setattr(service, "capture", no_capture)
+    monkeypatch.setattr(service, "collect", no_capture)
+    fixed = service.apply(track, path, repair_shared=True,
+                          release_fetcher=lambda _: picture(color=(20, 140, 180)))
+    candidate = service.owned(fixed["candidate_id"], track)
+    assert candidate["source_type"] == RELEASE_COVER and candidate["id"] not in candidates_before
+    assert embedded(path) == service.render(candidate, fixed["framing"])
+    assert packets(path) == before
+    after = dict(OggOpus(path))
+    assert {k:v for k,v in tags.items() if k != "metadata_block_picture"} == {k:v for k,v in after.items() if k != "metadata_block_picture"}
+    with db.db() as con:
+        service.record(con, track, {**fixed, "mode": "manual"})
+    old = path.read_bytes()
+    assert service.apply(track, path, repair_shared=True, release_fetcher=no_capture)["mode"] == "manual"
+    assert path.read_bytes() == old
+
+
+def test_missing_release_repair_retains_uncertain_cover_and_uses_negative_cache(db, environment, monkeypatch):
+    import uuid
+    from test_catalogue_album import add_audio_track
+    service = Artwork(db)
+    tid, path, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    track = db.owned("tracks", tid, "admin")
+    legacy = service.cache(track, picture(), "coverart", "Legacy", release=track["release_id"])
+    applied = service.apply(track, path, selection=legacy["id"])
+    with db.db() as con:
+        service.record(con, track, {**applied, "mode": "auto"})
+    old = path.read_bytes()
+    fetched = []
+    def missing(release):
+        fetched.append(release)
+        return None
+    monkeypatch.setattr(service, "collect", lambda *a, **k: pytest.fail("No source fallback without collision evidence"))
+    for _ in range(2):
+        result = service.apply(track, path, repair_shared=True, release_fetcher=missing)
+        assert result["unresolved"] and result["candidate_id"] == legacy["id"]
+        assert path.read_bytes() == old
+    assert fetched == [track["release_id"]]
+    assert service.legacy_collision(legacy) is False
+
+
+def test_shared_repair_action_backs_up_only_registered_sidecars_and_protects_pins(db, environment):
+    import sqlite3
+    import uuid
+    from test_catalogue_album import add_audio_track
+    service = Artwork(db)
+    first, first_path, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    second, _, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    guest, _, _ = add_audio_track(db, environment, str(uuid.uuid4()), user="guest")
+    pinned = db.owned("tracks", second, "admin")
+    pin = service.cache(pinned, picture(), "upload", "Pin")
+    with db.db() as con:
+        service.record(con, pinned, {"mode": "manual", "candidate_id": pin["id"], "framing": "original"})
+    cover = first_path.parent / "cover.jpg"
+    cover.write_bytes(picture())
+    unrelated = first_path.parent / "folder.jpg"
+    unrelated.write_bytes(picture(color=(0, 100, 100)))
+    guest_cover = environment[1] / "guest" / "audio" / "cover.jpg"
+    guest_cover.write_bytes(picture())
+    original = cover.read_bytes()
+    dbpath = environment[0] / "beets" / "admin" / "library.db"
+    dbpath.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(dbpath) as con:
+        con.execute("CREATE TABLE albums(artpath BLOB)")
+        con.executemany("INSERT INTO albums VALUES (?)", [(os.fsencode(cover),), (os.fsencode(cover),),
+            (os.fsencode(unrelated),), (os.fsencode(guest_cover),)])
+    with TestClient(create_app(db, start_workers=False)) as client:
+        response = client.post("/api/artwork/repair-shared", json={"user_id": "admin"})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["queued"] == 1 and result["pinned"] == 1
+        assert len(result["backups"]) == 1 and Path(result["backups"][0]).read_bytes() == original
+        assert not cover.exists() and unrelated.exists() and guest_cover.exists()
+        jobs = db.rows("SELECT * FROM jobs WHERE state='PENDING'")
+        assert len(jobs) == 1 and jobs[0]["target"] == first
+        assert json.loads(jobs[0]["payload"])["repair_shared"] is True
+        repeated = client.post("/api/artwork/repair-shared", json={"user_id": "admin"}).json()
+        assert repeated["queued"] == 0 and repeated["backups"] == []
+    assert db.owned("tracks", second, "admin")["operation_state"] == "IDLE"
+    assert db.owned("tracks", guest, "guest")["operation_state"] == "IDLE"
+
+
+def test_shared_repair_worker_uses_linked_source_fallback_for_actual_collision(db, audio, environment, monkeypatch):
+    import uuid
+    from test_catalogue_album import add_audio_track
+    track, origin, path = audio
+    db.update("tracks", track["id"], mbid=str(uuid.uuid4()), release_id=str(uuid.uuid4()))
+    track = db.owned("tracks", track["id"], "admin")
+    other_id, other_path, _ = add_audio_track(db, environment, str(uuid.uuid4()))
+    other = db.owned("tracks", other_id, "admin")
+    service = Artwork(db)
+    shared = picture(color=(180, 20, 20))
+    legacy = service.cache(track, shared, "coverart", "Legacy", release=track["release_id"])
+    other_legacy = service.cache(other, shared, "coverart", "Legacy", release=other["release_id"])
+    assert service.legacy_collision(legacy) and legacy["digest"] == other_legacy["digest"]
+    applied = service.apply(track, path, selection=legacy["id"])
+    with db.db() as con:
+        service.record(con, track, {**applied, "mode": "auto"})
+    fallback = service.cache(track, picture(color=(20, 140, 180)), "youtube", "Source", origin=origin)
+    stat = path.stat()
+    db.update("assets", track["current_asset_id"], sha256=sha256_file(path), size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    before, other_before = packets(path), other_path.read_bytes()
+    queue(db, track["id"], "admin", token(db, track), repair_shared=True)
+    job = db.claim()
+    pipeline = Pipeline(db)
+    calls = []
+    async def bridge(job, track, directory, mode, **kwargs):
+        calls.append(mode)
+        if mode == "artwork":
+            assert kwargs["repair_shared"]
+            return service.apply(track, kwargs["path"], repair_shared=True, release_fetcher=lambda _: None)
+        assert mode == "refresh"
+        return {"beets_id": 1}
+    monkeypatch.setattr(pipeline, "bridge", bridge)
+    monkeypatch.setattr(service, "collect", lambda *a, **k: pytest.fail("Use the existing linked source candidate"))
+    asyncio.run(pipeline.process_track(job))
+    db.finish_job(job["id"])
+    assert calls == ["artwork", "refresh"]
+    assert service.preference(track)["candidate_id"] == fallback["id"]
+    assert embedded(path) == service.render(fallback)
+    assert packets(path) == before and other_path.read_bytes() == other_before
+    final = db.owned("tracks", track["id"], "admin")
+    assert final["file_path"] == track["file_path"] and final["mbid"] == track["mbid"]
+    assert final["release_id"] == track["release_id"] and final["operation_state"] == "IDLE"
+    assert db.current_asset(track["id"])["sha256"] == sha256_file(path)
+    assert db.operation_receipt(json.loads(job["payload"])["operation"])["finalized_at"]

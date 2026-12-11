@@ -35,7 +35,7 @@
     $("artworkTitle").textContent = data.title;
     $("artworkMode").textContent = data.preference?.mode === "manual"
       ? "Pinned image. It stays selected during metadata changes and redownloads."
-      : "Automatic selection. Suitable album or embedded art first, then the best available YouTube thumbnail.";
+      : "Automatic selection. Verified release or embedded art first, then a linked YouTube thumbnail.";
     $("artworkCurrent").hidden = false; $("artworkCurrent").src = data.current_image_url;
     $("artworkCurrentEmpty").hidden = true;
     $("artworkCandidates").replaceChildren(...data.items.map(item => {
@@ -138,6 +138,14 @@
     const user = state.user, control = $("fillMissingCovers"); control.disabled = true;
     try { const data = await api("/api/artwork/fill-missing", {user_id: user}); if (user === state.user) { notice(data.message); await refreshTracks(false); } }
     finally { control.disabled = false; }
+  }));
+  $("repairSharedCovers").addEventListener("click", guard(async () => {
+    if (!confirm("Revalidate legacy automatic covers in the selected library and move Beets-registered shared cover files to a recoverable state backup? Manual artwork, audio and music metadata are retained.")) return;
+    const user = state.user, control = $("repairSharedCovers"); control.disabled = true;
+    try {
+      const data = await api("/api/artwork/repair-shared", {user_id: user});
+      if (user === state.user) { notice(data.message); await refreshTracks(false); }
+    } finally { control.disabled = false; }
   }));
   window.ArtworkUI = {open, reset};
 })();
