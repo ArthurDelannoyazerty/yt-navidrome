@@ -104,10 +104,11 @@ continues to require the project's authenticated reverse proxy.
 ## Deployment and Navidrome
 
 Rebuild or update the importer image normally. The standard image targets
-Linux x86-64 and includes the isolated runtime, so no additional Python packages,
-API keys or activation button are needed. First use downloads about **25 MB**
-of hash-verified official weights into `<state>/audio-analysis/models`. Keep the
-existing persistent state volume. Analysis of a large backlog takes background
+Linux x86-64. The worker installs the pinned isolated Essentia runtime in
+persistent state when analysis first needs it. No API keys or activation button
+are needed. First use requires internet access and room for the runtime as well
+as about **25 MB** of hash-verified model weights in
+`<state>/audio-analysis/models`. Keep the existing persistent state volume. Analysis of a large backlog takes background
 CPU time; the UI reports progress without promising an unmeasured duration.
 
 `AUDIO_ANALYSIS_ENABLED=true` is the default. Operators can disable the worker

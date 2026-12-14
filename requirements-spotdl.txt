@@ -1,0 +1,2 @@
+# Isolated, on-demand initial Spotify runtime; subsequent updates are managed separately.
+spotdl==4.6.0

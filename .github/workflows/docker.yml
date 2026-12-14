@@ -38,31 +38,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bin_dir="$RUNNER_TEMP/ci-audio-bin"
-          mkdir -p "$bin_dir"
-
-          # The pip wheel includes a ready-to-use FFmpeg executable. Avoid
-          # apt's full codec dependency tree (89 downloads on ubuntu-24.04).
-          python -m pip install --disable-pip-version-check --only-binary=:all: \
-            --no-deps --retries 2 --timeout 30 "imageio-ffmpeg==0.6.0"
-          ffmpeg_binary="$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
-          ln -s "$ffmpeg_binary" "$bin_dir/ffmpeg"
-
-          # Official acoustid/chromaprint fpcalc release (Linux x86_64).
-          # Pin the release checksum to prevent unexpected binary changes.
-          fpcalc_archive="$RUNNER_TEMP/fpcalc.tar.gz"
-          curl --fail --show-error --silent --location --retry 3 \
-            --connect-timeout 15 --max-time 90 \
-            "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-fpcalc-1.6.2-linux-x86_64.tar.gz" \
-            --output "$fpcalc_archive"
-          echo "c968ad4a0821592a79b158fb2e1f46cbe0a22a0a1dbc0743c67d68e75d15d2bb  $fpcalc_archive" \
-            | sha256sum -c -
-          extract_dir="$RUNNER_TEMP/ci-fpcalc-extracted"
-          mkdir -p "$extract_dir"
-          tar -xzf "$fpcalc_archive" -C "$extract_dir"
-          fpcalc_binary="$(find "$extract_dir" -type f -name fpcalc -print -quit)"
-          test -n "$fpcalc_binary"
-          install -m 755 "$fpcalc_binary" "$bin_dir/fpcalc"
+          python tools/install_media_tools.py "$RUNNER_TEMP/ci-media-tools"
+          bin_dir="$RUNNER_TEMP/ci-media-tools/bin"
 
           # Exercise real Navidrome scans after approval, album changes and
           # undo. Pin the upstream archive; fixtures disable external services
@@ -84,6 +61,7 @@ jobs:
           echo "$bin_dir" >> "$GITHUB_PATH"
           export PATH="$bin_dir:$PATH"
           ffmpeg -hide_banner -version | head -n 1
+          ffprobe -hide_banner -version | head -n 1
           fpcalc -version
 
           # Fail immediately if the bundled FFmpeg cannot encode the Opus
@@ -92,18 +70,87 @@ jobs:
             -i "sine=frequency=440:duration=3" -c:a libopus \
             -y "$RUNNER_TEMP/ci-audio-smoke.opus"
           test -s "$RUNNER_TEMP/ci-audio-smoke.opus"
+          test "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$RUNNER_TEMP/ci-audio-smoke.opus")" = opus
       - run: python -m pip install uv
       - run: uv sync --frozen --extra test
+      - name: Smoke-test on-demand Spotify runtime
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src uv run python - <<'PY'
+          import asyncio, os
+          from pathlib import Path
+          from store import Store
+          from spotdl_runtime import SpotDLRuntime
+
+          store = Store(Path(os.environ["RUNNER_TEMP"]) / "spotdl-bootstrap-check" / "state.sqlite")
+          store.init()
+
+          def report(level, message):
+              print(f"{level}: {message}", flush=True)
+
+          async def check():
+              first = SpotDLRuntime(store)
+              assert not first.installed() and not first.bootstrap.folder.exists()
+              active = await first._ensure_active(report)
+              assert first.installed() and active["ready"]
+              second = SpotDLRuntime(store)
+              assert second.installed()
+              assert (await second._ensure_active(report))["python"] == active["python"]
+              print("Verified initial spotDL runtime installation and persistent reuse")
+
+          asyncio.run(check())
+          PY
+      # The model manifest pins every weight's size and SHA-256. The engine
+      # re-verifies restored weights before using them; cache hits do not
+      # bypass validation. No application state or credentials are cached.
+      - name: Cache verified audio analysis model files
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/audio-analysis-models/*.pb
+          key: audio-models-v1-${{ hashFiles('src/audio_analysis_models.json') }}
       - name: Prepare the isolated audio analysis runtime and verified models
         timeout-minutes: 8
         shell: bash
         run: |
           set -euo pipefail
-          analysis_env="$RUNNER_TEMP/audio-analysis-venv"
           analysis_models="$RUNNER_TEMP/audio-analysis-models"
-          uv venv --python "$(command -v python)" "$analysis_env"
-          uv pip install --python "$analysis_env/bin/python" --only-binary=:all: \
-            -r requirements-audio-analysis.txt
+          # Exercise the same persistent-runtime installer used in production.
+          # Reopen it once to verify an existing validated venv is reusable.
+          analysis_env="$(PYTHONPATH=src uv run python - <<'PY'
+          import asyncio, json, os, sys
+          from pathlib import Path
+          from managed_runtime import ManagedRuntime
+          from runtime import run_process
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          def manager():
+              return ManagedRuntime(root / "audio-analysis-runtime", Path("requirements-audio-analysis.txt"),
+                                    name="audio analysis")
+          def report(level, message):
+              print(f"{level}: {message}", file=sys.stderr)
+          async def verify(python):
+              output = root / "audio-analysis-probe.json"
+              output.unlink(missing_ok=True)
+              try:
+                  await run_process([python, "src/audio_analysis_engine.py", "probe",
+                                     "--models-dir", root / "audio-analysis-models", "--output", output],
+                                    report, timeout=120)
+              finally:
+                  if output.is_file():
+                      print(output.read_text(), file=sys.stderr)
+              assert json.loads(output.read_text())["ok"] is True
+          async def prepare():
+              first = manager()
+              await first.ensure(verify, report)
+              second = manager()
+              assert second.ready() and second.python == first.python
+              await second.ensure(verify, report)
+              print(second.python.parent.parent)
+          asyncio.run(prepare())
+          PY
+          )"
           # The engine returns its detailed failure in JSON instead of stderr.
           # Keep each attempt in the validation artifact and fail closed on
           # non-retryable errors, missing reports or exhausted retries.
@@ -170,10 +217,35 @@ jobs:
             type=ref,event=tag
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
+      - name: Measure published baseline image
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Record the platform digest, so a change to latest cannot silently
+          # change the comparison. No baseline image layers need downloading.
+          manifest="$(timeout 45s docker buildx imagetools inspect --raw "$image:latest")"
+          if jq -e 'has("manifests")' >/dev/null <<<"$manifest"; then
+            digest="$(jq -er '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' <<<"$manifest")"
+            manifest="$(timeout 45s docker buildx imagetools inspect --raw "$image@$digest")"
+          else
+            digest="$(timeout 45s docker buildx imagetools inspect "$image:latest" | awk '/^Digest:/{print $2; exit}')"
+          fi
+          jq -c --arg digest "$digest" '{image:"published",digest:$digest,compressed_layer_bytes:([.layers[].size]|add),layers:(.layers|length)}' <<<"$manifest"
+      - name: Start build timer
+        id: build_timer
+        shell: bash
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
+          # Export a real compressed candidate for size comparison on PRs,
+          # without publishing any experimental image to the registry.
+          outputs: ${{ github.event_name == 'pull_request' && 'type=oci,dest=/tmp/yt-navidrome-ci.tar,compression=gzip' || '' }}
           pull: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -181,3 +253,35 @@ jobs:
             DOWNLOADER_BUILD=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Report build duration and candidate image size
+        shell: bash
+        env:
+          BUILD_STARTED: ${{ steps.build_timer.outputs.started }}
+        run: |
+          set -euo pipefail
+          echo "BUILD_SECONDS=$(( $(date +%s) - BUILD_STARTED ))"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            python3 - /tmp/yt-navidrome-ci.tar <<'PY'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:") as archive:
+              def read(name):
+                  return json.load(archive.extractfile(name))
+              def blob(descriptor):
+                  algorithm, digest = descriptor["digest"].split(":", 1)
+                  return read(f"blobs/{algorithm}/{digest}")
+              def walk(index):
+                  for entry in index["manifests"]:
+                      doc = blob(entry)
+                      if "manifests" in doc:
+                          yield from walk(doc)
+                      elif "layers" in doc and "config" in doc:
+                          config = blob(doc["config"])
+                          if config.get("os") == "linux" and config.get("architecture") == "amd64":
+                              yield entry, doc
+              [(entry, manifest)] = list(walk(read("index.json")))
+              print(json.dumps({"image": "candidate", "digest": entry["digest"],
+                                "compressed_layer_bytes": sum(layer["size"] for layer in manifest["layers"]),
+                                "layers": len(manifest["layers"])}))
+          PY
+            rm /tmp/yt-navidrome-ci.tar
+          fi

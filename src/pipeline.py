@@ -1377,7 +1377,7 @@ class Pipeline:
                         self.store.set_setting("next_downloader_update", future.timestamp())
                         if next_at is not None:
                             self.start_update()
-                if os.getenv("SPOTDL_UPDATE_ENABLED", "true").lower() == "true":
+                if os.getenv("SPOTDL_UPDATE_ENABLED", "true").lower() == "true" and self.spotdl.installed():
                     next_at = self.store.setting("next_spotdl_update")
                     phase = schedule_state(next_at, now)
                     if phase in {"UNSCHEDULED", "DUE"}:

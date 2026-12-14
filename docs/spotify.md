@@ -68,8 +68,14 @@ URL support does not confer private access.
 ## Updates and rollback
 
 spotDL is installed in its own environment, separate from the application/beets
-and yt-dlp environments. The container bundles spotDL 4.6.0. Maintenance displays
-its active version, previous update outcome and next scheduled update, with
+and yt-dlp environments. The container prepares spotDL 4.6.0 on the first Spotify
+operation, in a versioned environment under persistent state. The first install
+requires internet access and disk space; subsequent container restarts reuse it.
+No Spotify environment is installed for unused Spotify functionality unless an
+update is explicitly requested. Existing validated update/rollback pointers
+are preserved, and pointers to the old bundled environment are recovered by
+installing the same initial version. Maintenance displays its active version,
+previous update outcome and next scheduled update, with
 **Update spotDL** and **Roll back spotDL** controls next to the yt-dlp controls.
 
 An update installs a fresh stable spotDL 4.x environment, checks the exact bridge
@@ -83,6 +89,8 @@ SPOTDL_UPDATE_ENABLED=true
 SPOTDL_UPDATE_TIME=04:30
 TZ=Europe/Paris
 ```
+
+Scheduled updates apply only to an installed Spotify runtime.
 
 For development, install spotDL in a separate virtual environment and set
 `SPOTDL_PYTHON` to its Python interpreter. Do not add spotDL to the application's
