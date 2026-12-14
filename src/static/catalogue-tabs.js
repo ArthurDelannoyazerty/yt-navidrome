@@ -1,7 +1,7 @@
 /* Catalogue sections share navigation, but load only their visible workspace. */
 "use strict";
 window.CatalogueTabs = (() => {
-  const sections = new Set(["search", "cache", "language", "audio-analysis"]);
+  const sections = new Set(["search", "cache", "language", "audio-analysis", "audio-editor"]);
   const links = () => document.querySelectorAll("[data-catalogue-tab]");
   function updateLinks() {
     for (const link of links()) {
@@ -22,10 +22,12 @@ window.CatalogueTabs = (() => {
     window.CatalogueUI?.leave();
     window.LanguageUI?.leave();
     window.AudioAnalysisUI?.leave();
+    window.AudioEditorUI?.leave();
   }
   function reset() {
     leave();
     window.AudioAnalysisUI?.reset();
+    window.AudioEditorUI?.reset();
     show("search");
   }
   async function enter() {
@@ -33,6 +35,7 @@ window.CatalogueTabs = (() => {
     if (!state.user || state.tab !== "catalogue") return;
     if (state.catalogueView === "language") await window.LanguageUI?.enter();
     else if (state.catalogueView === "audio-analysis") await window.AudioAnalysisUI?.enter();
+    else if (state.catalogueView === "audio-editor") await window.AudioEditorUI?.enter();
     else await window.CatalogueUI?.enter();
   }
   async function select(section, {noHistory = false, skipEnter = false} = {}) {
@@ -49,6 +52,7 @@ window.CatalogueTabs = (() => {
     if (section === "search") await window.CatalogueUI?.openRoute(route);
     else if (section === "language") await window.LanguageUI?.openRoute(route);
     else if (section === "audio-analysis") await window.AudioAnalysisUI?.openRoute(route);
+    else if (section === "audio-editor") await window.AudioEditorUI?.openRoute(route);
     else await enter();
   }
   for (const link of links()) link.addEventListener("click", event => {

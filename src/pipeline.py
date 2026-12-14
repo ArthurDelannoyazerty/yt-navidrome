@@ -270,6 +270,9 @@ class Pipeline:
                 reused = self.store.one("SELECT 1 FROM assets WHERE path=? AND state='CURRENT'", (str(path),))
                 if not reused:
                     path.unlink(missing_ok=True)
+            from audio_editor import purge_track_files
+            from audio_analysis_publish import finish_file_mutation
+            await finish_file_mutation(purge_track_files, self.store, receipt["user_id"], result["track"]["id"])
             for source_id in result.get("sources", []):
                 source = self.store.one("SELECT * FROM sources WHERE id=? AND user_id=?", (source_id, receipt["user_id"]))
                 if source:
@@ -441,6 +444,9 @@ class Pipeline:
         if path and path.is_relative_to(user_root):
             path.unlink(missing_ok=True)
         self.store.delete_track(track_id, track["user_id"])
+        from audio_editor import purge_track_files
+        from audio_analysis_publish import finish_file_mutation
+        await finish_file_mutation(purge_track_files, self.store, track["user_id"], track_id)
         shutil.rmtree(directory, ignore_errors=True)
 
     async def process_delete(self, job, track, action: str, operation: str):
@@ -910,6 +916,10 @@ class Pipeline:
             return
         if mode == "artwork":
             from artwork_jobs import process
+            await process(self, job)
+            return
+        if mode == "audio_edit":
+            from audio_editor import process
             await process(self, job)
             return
         operation = payload.get("operation", str(job["id"]))

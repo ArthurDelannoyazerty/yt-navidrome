@@ -238,6 +238,10 @@ async function fixtureServer(t, data) {
         }
         const parts = url.pathname.split("/");
         const current = data.tracks.find(track => track.id === parts[3]);
+        if (url.pathname === "/api/audio-editor/tracks/edit-1/cut") {
+          data.editorTrack = {...data.editorTrack,revision:"b".repeat(64),duration_ms:90000,can_undo:true};
+          result = {message:"Audio cut queued"};
+        }
         if (url.pathname === "/api/audio-analysis/retry") {
           for (const item of data.analysisResults || [])
             if (["failed", "blocked"].includes(item.status) && (!payload.track_id || payload.track_id === item.track_id)) item.status = "queued";
@@ -363,6 +367,17 @@ async function fixtureServer(t, data) {
         const limit = Number(url.searchParams.get("limit")||100);
         result = {total:list.length,offset,limit,items:list.slice(offset,offset+limit),
           has_more:offset+limit<list.length};
+      }
+      else if (url.pathname === "/api/audio-editor/tracks") {
+        result={items:[{id:"edit-1",title:"A song to edit",operation_state:"IDLE"}],page:1,pages:1,total:1};
+      }
+      else if (url.pathname === "/api/audio-editor/tracks/edit-1") result=data.editorTrack;
+      else if (url.pathname === "/api/audio-editor/tracks/edit-1/waveform") {
+        result={duration_ms:data.editorTrack.duration_ms,period_ms:100,
+          peaks:Buffer.from(Array.from({length:Math.ceil(data.editorTrack.duration_ms/100)},(_,i)=>[90+i%20,170-i%20]).flat()).toString("base64")};
+      }
+      else if (url.pathname === "/api/audio-editor/tracks/edit-1/preview") {
+        response.setHeader("Content-Type","audio/ogg");response.end();return;
       }
       else if (url.pathname === "/api/audio-analysis") {
         const all = data.analysisResults || [];
@@ -1872,7 +1887,7 @@ test("real browser: Catalogue sections, analysis pagination and legacy Language 
   assert.equal(data.reads.some(url=>url.startsWith('/api/musicbrainz/approval-prefetch-status')),false,
     "Search does not start hidden cache polling");
   assert.deepEqual(await chrome.evaluate("Array.from(document.querySelectorAll('[data-catalogue-tab]')).map(x=>x.dataset.catalogueTab)"),
-    ["search","cache","language","audio-analysis"]);
+    ["search","cache","language","audio-analysis","audio-editor"]);
   await chrome.evaluate("document.querySelector('[data-catalogue-tab=audio-analysis]').click()");
   await chrome.until("document.querySelectorAll('#audioAnalysisResults tr').length===50");
   assert.equal(await chrome.evaluate("location.pathname"),"/libraries/admin/catalogue/audio-analysis");
@@ -1907,5 +1922,39 @@ test("real browser: Catalogue sections, analysis pagination and legacy Language 
   assert.equal(await chrome.evaluate("document.documentElement.scrollWidth <= innerWidth+1"),true,
     "The analysis table scrolls inside its own region on a narrow screen");
   await chrome.screenshot("catalogue-audio-analysis-mobile");
+  assert.deepEqual(chrome.errors,[]);
+});
+
+
+test("real browser: audio editor zoom, precise cut and reload without cross-library state", {timeout:60000}, async t=>{
+  const chrome=await browser(t);if(!chrome)return;
+  const data=fixtures();data.strictCsp=true;
+  data.editorTrack={track_id:"edit-1",title:"A song to edit",revision:"a".repeat(64),duration_ms:120000,
+    state:"IDLE",working:false,editable:true,can_undo:false,can_retry:false};
+  const origin=await fixtureServer(t,data);
+  await chrome.send("Emulation.setDeviceMetricsOverride",{width:1280,height:950,deviceScaleFactor:1,mobile:false});
+  await chrome.send("Page.navigate",{url:origin+"/libraries/admin/catalogue/audio-editor"});
+  await chrome.until("document.querySelector('#audioEditorTracks option[value=edit-1]')");
+  assert.equal(data.reads.some(url=>url.includes("/waveform")),false);
+  await chrome.evaluate("document.querySelector('#audioEditorTracks').value='edit-1';document.querySelector('#audioEditorTracks').dispatchEvent(new Event('change'))");
+  await chrome.until("!document.querySelector('#audioEditorControls').hidden");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioEditorCut').disabled"),true);
+  assert.equal(await chrome.evaluate("new URLSearchParams(location.search).get('track')"),"edit-1");
+  await chrome.evaluate("document.querySelector('#audioEditorStart').value='20.125';document.querySelector('#audioEditorStart').dispatchEvent(new Event('input'));document.querySelector('#audioEditorEnd').value='50.125';document.querySelector('#audioEditorEnd').dispatchEvent(new Event('input'))");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioEditorLength').textContent"),"30.000 s");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioEditorResultLength').textContent"),"90.000 s");
+  await chrome.evaluate("document.querySelector('#audioEditorZoomSelection').click()");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioEditorPan').disabled"),false);
+  assert.equal(data.reads.filter(url=>url.includes("/waveform")).length,1,"Zoom is entirely local");
+  await chrome.screenshot("catalogue-audio-editor");
+  await chrome.evaluate("document.querySelector('#audioEditorCut').click()");
+  await chrome.until("!document.querySelector('#audioEditorControls').hidden && !document.querySelector('#audioEditorUndo').disabled");
+  assert.deepEqual(data.writes.find(row=>row.path==="/api/audio-editor/tracks/edit-1/cut").body,
+    {user_id:"admin",revision:"a".repeat(64),start_ms:20125,end_ms:50125});
+  assert.equal(await chrome.evaluate("document.querySelector('#audioEditorResultLength').textContent"),"90.000 s");
+  await chrome.send("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});
+  assert.equal(await chrome.evaluate("document.documentElement.scrollWidth <= innerWidth+1"),true);
+  await chrome.evaluate("document.querySelector('[data-catalogue-tab=search]').click()");
+  assert.equal(await chrome.evaluate("document.querySelector('#audioEditorAudio').hasAttribute('src')"),false);
   assert.deepEqual(chrome.errors,[]);
 });

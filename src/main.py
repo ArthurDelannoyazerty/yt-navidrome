@@ -28,6 +28,7 @@ from catalogue_routes import install_catalogue_routes, cache_worker
 from review_routes import install_review_routes
 from artwork_routes import install_artwork_routes
 from audio_analysis_routes import install_audio_analysis_routes
+from audio_editor_routes import install_audio_editor_routes
 from language_review_routes import install_language_review_routes
 from providers import parse_source
 from store import SCHEMA_VERSION, Store
@@ -36,7 +37,7 @@ from state_machines import MACHINES, SOURCE_INACTIVE, SERVICE
 STATIC_ROOT = ROOT / "static"
 INDEX_TEMPLATE = (STATIC_ROOT / "index.html").read_text()
 _asset_digest = hashlib.sha256()
-for _asset_name in ("style.css", "ui-state.js", "router.js", "app.js", "spotify-ui.js", "metadata-ui.js", "artwork-ui.js", "help-ui.js", "pele-flowchart.js", "catalogue-ui.js", "album-ui.js", "language-ui.js", "force-graph.css", "force-graph.min.js", "graph-ui.js", "navigation.js", "catalogue-tabs.js", "audio-analysis-ui.js"):
+for _asset_name in ("style.css", "ui-state.js", "router.js", "app.js", "spotify-ui.js", "metadata-ui.js", "artwork-ui.js", "help-ui.js", "pele-flowchart.js", "catalogue-ui.js", "album-ui.js", "language-ui.js", "force-graph.css", "force-graph.min.js", "graph-ui.js", "navigation.js", "catalogue-tabs.js", "audio-analysis-ui.js", "audio-editor-ui.js"):
     _asset_digest.update((STATIC_ROOT / _asset_name).read_bytes())
 STATIC_VERSION = _asset_digest.hexdigest()[:12]
 
@@ -212,6 +213,7 @@ def create_app(store=None, start_workers=True):
     install_metadata_routes(app, store)
     install_review_routes(app, store)
     install_artwork_routes(app, store)
+    install_audio_editor_routes(app, store)
     catalogue, albums = install_catalogue_routes(app, store, pipeline)
     analysis = install_audio_analysis_routes(app, store, catalogue, pipeline)
     language_review = install_language_review_routes(app, store, catalogue, albums)
@@ -290,7 +292,7 @@ def create_app(store=None, start_workers=True):
         if page in {"music", "approval", "sources", "help"}:
             return len(rest) <= 1
         if page in {"catalogue", "graph"}:
-            return (page == "catalogue" and len(rest) == 1 and rest[0] in {"cache", "language", "audio-analysis"}) or not rest or (len(rest) == 2 and
+            return (page == "catalogue" and len(rest) == 1 and rest[0] in {"cache", "language", "audio-analysis", "audio-editor"}) or not rest or (len(rest) == 2 and
                                 rest[0] in {"artist", "recording", "release", "release-group", "work"})
         if page == "albums":
             return not rest or len(rest) == 1 or (len(rest) == 3 and rest[1] == "editions")

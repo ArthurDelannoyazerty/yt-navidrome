@@ -788,6 +788,12 @@ def main(request):
         # Beets item. Do not initialize identification/artwork/lyrics plugins.
         return Bridge(user, local_only=True).refresh_item(request["track"])
     bridge = Bridge(user)
+    if mode == "audio_edit_loudness":
+        from beets.library import Item
+        path = request["path"]
+        values = bridge.measure_loudness(Item.from_path(str(path)))
+        write_loudness_tags(path, values)
+        return {"loudness": values}
     if mode == "audit_many":
         return bridge.audit_many(request["tracks"])
     if mode == "metadata":

@@ -295,6 +295,9 @@ async def _finish(pipeline, job: dict, receipt: dict) -> None:
                     "SELECT 1 FROM tracks WHERE file_path=? LIMIT 1", (str(path),)
                 ):
                     path.unlink(missing_ok=True)
+            from audio_editor import purge_track_files
+            from audio_analysis_publish import finish_file_mutation
+            await finish_file_mutation(purge_track_files, store, user, track_id)
             shutil.rmtree(track_stage, ignore_errors=True)
             shutil.rmtree(cleanup_stage, ignore_errors=True)
         playlist = result.get("playlist_path")

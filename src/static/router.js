@@ -52,8 +52,13 @@
       if (query.has("status")) result.status = stringParam(query, "status", 40);
       if (query.has("q")) result.q = stringParam(query, "q", 2048);
     } else if (tab === "catalogue") {
-      if (rest.length === 1 && ["cache", "language", "audio-analysis"].includes(rest[0])) {
+      if (rest.length === 1 && ["cache", "language", "audio-analysis", "audio-editor"].includes(rest[0])) {
         result.section = rest[0];
+        if (result.section === "audio-editor") {
+          if (query.has("q")) result.q = stringParam(query, "q", 200);
+          if (query.has("page")) result.page = integer(query.get("page"), 1, 100000);
+          if (validId(query.get("track"))) result.trackId = query.get("track");
+        }
         if (["audio-analysis", "language"].includes(result.section)) {
           if (query.has("q")) result.q = stringParam(query, "q", 200);
           if (query.has("status")) result.status = stringParam(query, "status", 40);
@@ -112,8 +117,13 @@
       add("q", route.q, 2048);
       add("status", route.status && route.status !== "NEEDS_APPROVAL" ? route.status : "", 40);
     } else if (route.tab === "catalogue") {
-      if (["cache", "language", "audio-analysis"].includes(route.section)) {
+      if (["cache", "language", "audio-analysis", "audio-editor"].includes(route.section)) {
         suffix = "/" + route.section;
+        if (route.section === "audio-editor") {
+          add("q", route.q, 200);
+          if (route.page > 1) query.set("page", String(integer(route.page, 1, 100000)));
+          if (validId(route.trackId)) query.set("track", route.trackId);
+        }
         if (["audio-analysis", "language"].includes(route.section)) {
           add("q", route.q, 200);
           const defaultStatus = route.section === "language" ? "waiting" : "all";
