@@ -113,7 +113,7 @@ def test_symlinked_runtime_cannot_delete_another_directory(tmp_path, monkeypatch
     target = tmp_path / "other"
     target.mkdir()
     (target / "keep").touch()
-    runtime.folder.parent.mkdir(parents=True)
+    runtime.folder.parent.mkdir(parents=True, exist_ok=True)
     runtime.folder.symlink_to(target, target_is_directory=True)
     with pytest.raises(ValueError, match="symlinked"):
         asyncio.run(runtime.ensure(verify, report))
