@@ -21,6 +21,7 @@ def test_direct_frontend_urls_serve_the_same_csp_protected_shell(db, environment
             "/libraries/admin/catalogue/cache",
             "/libraries/admin/catalogue/language",
             "/libraries/admin/catalogue/audio-analysis?page=2&status=failed",
+            "/libraries/admin/catalogue/audio-editor?track="+ALBUM,
             "/libraries/admin/catalogue/recording/" + ALBUM,
             "/libraries/admin/catalogue/release-group/" + ALBUM,
             "/libraries/admin/albums",

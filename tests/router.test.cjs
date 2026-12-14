@@ -18,6 +18,7 @@ const routes = [
   {user,tab:"catalogue",section:"cache"},
   {user,tab:"catalogue",section:"language"},
   {user,tab:"catalogue",section:"audio-analysis",q:"Anime",status:"failed",page:3},
+  {user,tab:"catalogue",section:"audio-editor",trackId:a,q:"A song",page:2},
   {user,tab:"album"},
   {user,tab:"album",familyId:a},
   {user,tab:"album",familyId:a,editionId:b,includeAssigned:true,q:"Business"},

@@ -17,6 +17,7 @@
   <script src="/static/album-ui.js?v=__STATIC_VERSION__" defer></script>
   <script src="/static/language-ui.js?v=__STATIC_VERSION__" defer></script>
   <script src="/static/audio-analysis-ui.js?v=__STATIC_VERSION__" defer></script>
+  <script src="/static/audio-editor-ui.js?v=__STATIC_VERSION__" defer></script>
   <script src="/static/catalogue-tabs.js?v=__STATIC_VERSION__" defer></script>
   <script src="/static/force-graph.min.js?v=__STATIC_VERSION__" defer></script>
   <script src="/static/graph-ui.js?v=__STATIC_VERSION__" defer></script>
@@ -227,6 +228,7 @@
       <a class="catalogue-tab stat" data-catalogue-tab="cache" href="/" aria-controls="catalogueCachePanel">Cache status</a>
       <a class="catalogue-tab stat" data-catalogue-tab="language" href="/" aria-controls="catalogueLanguagePanel">Language</a>
       <a class="catalogue-tab stat" data-catalogue-tab="audio-analysis" href="/" aria-controls="audioAnalysisPanel">Audio analysis</a>
+      <a class="catalogue-tab stat" data-catalogue-tab="audio-editor" href="/" aria-controls="audioEditorPanel">Audio editor</a>
     </nav>
     <div id="catalogueSearchPanel" data-catalogue-panel="search" class="catalogue-subpanel">
     <div class="catalogue-explorer">
@@ -384,6 +386,58 @@
         <label class="analysis-page-size">Per page<select id="audioAnalysisPageSize"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label>
         <button id="audioAnalysisNext" type="button" class="secondary" disabled>Next</button>
       </nav>
+    </section>
+    <section class="catalogue-subpanel audio-editor-panel" data-catalogue-panel="audio-editor" id="audioEditorPanel" hidden aria-labelledby="audioEditorHeading">
+      <h3 id="audioEditorHeading">Audio editor</h3>
+      <form id="audioEditorSearchForm" class="row editor-search">
+        <label class="control-field">Find music<input id="audioEditorQuery" type="search" maxlength="200" placeholder="Song, artist or source URL"></label>
+        <button type="submit" class="secondary">Search</button>
+      </form>
+      <div class="editor-layout">
+        <section class="editor-library" aria-label="Local music">
+          <label for="audioEditorTracks">Tracks</label>
+          <select id="audioEditorTracks" size="9" aria-label="Select music to edit"></select>
+          <nav class="pagination editor-pagination" aria-label="Music pages">
+            <button type="button" class="secondary" id="audioEditorPrev">Previous</button>
+            <span id="audioEditorPage">1 / 1</span>
+            <button type="button" class="secondary" id="audioEditorNext">Next</button>
+          </nav>
+        </section>
+        <section class="editor-workspace" aria-label="Selected track editor">
+          <h3 id="audioEditorTitle">Select a track</h3>
+          <p id="audioEditorStatus" class="hint" role="status" aria-live="polite"></p>
+          <div id="audioEditorControls" hidden>
+            <audio id="audioEditorAudio" controls preload="metadata" aria-label="Listen to original audio"></audio>
+            <div class="row editor-zoom" aria-label="Waveform zoom">
+              <button type="button" class="secondary" id="audioEditorZoomOut" aria-label="Zoom out">−</button>
+              <button type="button" class="secondary" id="audioEditorZoomIn" aria-label="Zoom in">+</button>
+              <button type="button" class="secondary" id="audioEditorFit">Fit</button>
+              <button type="button" class="secondary" id="audioEditorZoomSelection">Zoom selection</button>
+              <small id="audioEditorView"></small>
+            </div>
+            <div class="editor-wave-wrap">
+              <canvas id="audioEditorWave" role="img" aria-label="Audio waveform. Drag to select a region, or use the start and end fields below. Click to seek."></canvas>
+              <input id="audioEditorPan" type="range" min="0" max="0" value="0" step="1" aria-label="Scroll waveform horizontally">
+            </div>
+            <div class="editor-selection">
+              <div><label>Start (seconds)<input id="audioEditorStart" type="number" min="0" step="0.001" value="0"></label>
+                <button type="button" class="secondary" id="audioEditorStartHere">Use playhead</button></div>
+              <div><label>End (seconds)<input id="audioEditorEnd" type="number" min="0" step="0.001" value="0"></label>
+                <button type="button" class="secondary" id="audioEditorEndHere">Use playhead</button></div>
+              <div class="editor-lengths"><small>Selected length</small><strong id="audioEditorLength">0.000 s</strong>
+                <small>New duration</small><strong id="audioEditorResultLength">—</strong></div>
+            </div>
+            <div class="row editor-actions">
+              <button type="button" class="secondary" id="audioEditorPlaySelection">Play selection</button>
+              <button type="button" class="secondary" id="audioEditorAudition" title="Listen across an approximate playback skip; the saved cut uses precise timestamps.">Preview cut</button>
+              <button type="button" class="danger" id="audioEditorCut" disabled>Remove selection</button>
+              <button type="button" class="secondary" id="audioEditorUndo" disabled>Undo last cut</button>
+            </div>
+          </div>
+          <button type="button" class="secondary" id="audioEditorRetry" hidden>Retry operation</button>
+          <button type="button" class="secondary" id="audioEditorReload" hidden>Reload track</button>
+        </section>
+      </div>
     </section>
   </section>
 
