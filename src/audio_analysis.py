@@ -105,7 +105,15 @@ class AudioAnalysis:
         self.engine_version = ENGINE_VERSION
         self.root = store.path.parent / 'audio-analysis'
         self.models = self.root / 'models'
-        self.python = os.getenv('AUDIO_ANALYSIS_PYTHON', '/opt/audio-analysis/bin/python')
+        configured = os.getenv('AUDIO_ANALYSIS_PYTHON')
+        self.runtime = None
+        if configured:
+            self.python = configured
+        else:
+            from managed_runtime import ManagedRuntime
+            self.runtime = ManagedRuntime(self.root / 'runtime', common.ROOT.parent / 'requirements-audio-analysis.txt',
+                                          name='audio analysis')
+            self.python = str(self.runtime.python)
         self.enabled = os.getenv('AUDIO_ANALYSIS_ENABLED', 'true').lower() not in {'false', '0', 'no'}
         self.wake = asyncio.Event()
         self.engine = {'available': False, 'status': 'pending',
@@ -221,10 +229,14 @@ class AudioAnalysis:
             return True
         if time.time() < self.prepare_after:
             return False
-        self.engine.update(status='preparing', message='Preparing the local models; this runs once and is cached.')
+        self.engine.update(status='preparing', message='Preparing the persistent analysis runtime and local models.')
         try:
-            if not Path(self.python).is_file() and not shutil.which(self.python):
-                raise RuntimeError('Audio runtime is missing. Rebuild the image, or configure AUDIO_ANALYSIS_PYTHON.')
+            if self.runtime is not None:
+                await self.runtime.ensure(
+                    lambda python: self.command('probe', self.root / 'setup', timeout=120),
+                    self._engine_report)
+            elif not Path(self.python).is_file() and not shutil.which(self.python):
+                raise RuntimeError('Configured AUDIO_ANALYSIS_PYTHON is missing; remove the override to use the managed runtime.')
             await self.command('prepare', self.root / 'setup', timeout=900)
             self.engine.update(available=True,status='ready',message='Local models are ready. Audio stays on this server.')
             self.prepared = True

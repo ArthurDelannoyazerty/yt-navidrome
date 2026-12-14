@@ -1,12 +1,25 @@
 # Local audio analysis engine
 
 Automatic enrichment uses a separate CPU process. Approval, album selection,
-downloading and the API do not import TensorFlow. The image includes a pinned
-Python 3.13 environment at `/opt/audio-analysis`; `AUDIO_ANALYSIS_PYTHON` can point
-to another environment installed from `requirements-audio-analysis.txt`.
+downloading and the API do not import TensorFlow. The slim image contains the
+pinned requirements but not the large Essentia/TensorFlow wheel. When eligible
+analysis work first exists, the worker installs and smoke-tests the isolated
+environment in `<state>/audio-analysis/runtime/pinned-*`. It survives container
+replacements and is reused when the requirements and Python/platform ABI match.
+An incomplete installation is recovered; an incompatible cached environment
+is repaired. No install occurs when analysis is disabled or no work is queued.
+The first installation needs internet access and sufficient persistent SSD
+space. Existing models and database results are retained. The wheel archive
+is not retained in the uv cache. Prior versioned runtimes remain available for
+image rollback and can be removed manually when the corresponding image is
+no longer used.
+
+`AUDIO_ANALYSIS_PYTHON` can explicitly point to another environment installed
+from `requirements-audio-analysis.txt`. Remove an explicit obsolete
+`/opt/audio-analysis/bin/python` override to use the managed default.
 
 The official `essentia-tensorflow==2.1b6.dev1389` release has CPython 3.13 Linux
-**x86-64** wheels. The Docker build deliberately requires wheels rather than
+**x86-64** wheels. The managed installation deliberately requires wheels rather than
 silently trying a source build. An ARM Linux image requires a separately built,
 compatible Essentia/TensorFlow runtime; the standard image and CI target x86-64.
 NumPy and the other dependencies are pinned separately from beets.

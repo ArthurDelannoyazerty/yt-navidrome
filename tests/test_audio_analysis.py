@@ -358,3 +358,30 @@ def test_schema_upgrade_preserves_existing_music(db,environment):
     assert reopened.one('PRAGMA user_version')['user_version'] == SCHEMA_VERSION
     assert reopened.one('SELECT id FROM tracks WHERE id=?',(tid,))
     assert reopened.one('SELECT COUNT(*) AS n FROM audio_analysis_tracks')['n'] == 0
+
+
+def test_analysis_prepares_managed_runtime_only_when_requested(db, monkeypatch):
+    monkeypatch.delenv("AUDIO_ANALYSIS_PYTHON", raising=False)
+    value, calls = manager(db, monkeypatch)
+    assert value.runtime is not None and not value.runtime.folder.exists()
+    installs = []
+
+    async def ensure(verify, report):
+        installs.append(value.runtime.python)
+        await verify(value.runtime.python)
+        return value.runtime.python
+
+    monkeypatch.setattr(value.runtime, "ensure", ensure)
+    assert asyncio.run(value.prepare())
+    assert asyncio.run(value.prepare())
+    assert installs == [value.runtime.python]
+    assert calls == ["probe", "prepare"]
+
+
+def test_analysis_explicit_interpreter_bypasses_managed_install(db, monkeypatch):
+    import sys
+    monkeypatch.setenv("AUDIO_ANALYSIS_PYTHON", sys.executable)
+    value, calls = manager(db, monkeypatch)
+    assert value.runtime is None and value.python == sys.executable
+    assert asyncio.run(value.prepare())
+    assert calls == ["prepare"]

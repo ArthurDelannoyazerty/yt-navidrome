@@ -86,11 +86,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          analysis_env="$RUNNER_TEMP/audio-analysis-venv"
           analysis_models="$RUNNER_TEMP/audio-analysis-models"
-          uv venv --python "$(command -v python)" "$analysis_env"
-          uv pip install --python "$analysis_env/bin/python" --only-binary=:all: \
-            -r requirements-audio-analysis.txt
+          # Exercise the same persistent-runtime installer used in production.
+          # Reopen it once to verify an existing validated venv is reusable.
+          analysis_env="$(PYTHONPATH=src uv run python - <<'PY'
+          import asyncio, json, os, sys
+          from pathlib import Path
+          from managed_runtime import ManagedRuntime
+          from runtime import run_process
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          def manager():
+              return ManagedRuntime(root / "audio-analysis-runtime", Path("requirements-audio-analysis.txt"),
+                                    name="audio analysis")
+          def report(level, message):
+              print(f"{level}: {message}", file=sys.stderr)
+          async def verify(python):
+              output = root / "audio-analysis-probe.json"
+              output.unlink(missing_ok=True)
+              try:
+                  await run_process([python, "src/audio_analysis_engine.py", "probe",
+                                     "--models-dir", root / "audio-analysis-models", "--output", output],
+                                    report, timeout=120)
+              finally:
+                  if output.is_file():
+                      print(output.read_text(), file=sys.stderr)
+              assert json.loads(output.read_text())["ok"] is True
+          async def prepare():
+              first = manager()
+              await first.ensure(verify, report)
+              second = manager()
+              assert second.ready() and second.python == first.python
+              await second.ensure(verify, report)
+              print(second.python.parent.parent)
+          asyncio.run(prepare())
+          PY
+          )"
           # The engine returns its detailed failure in JSON instead of stderr.
           # Keep each attempt in the validation artifact and fail closed on
           # non-retryable errors, missing reports or exhausted retries.

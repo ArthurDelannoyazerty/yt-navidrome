@@ -49,8 +49,9 @@ tags when the approved metadata supports them. Unknown origin stays unclassified
 "orchestral" or a model's "cinematic" prediction does not prove a soundtrack's
 origin. Personal stars are untouched and no embeddings are stored.
 
-The Docker image includes a separate pinned Essentia runtime. Its five verified
-model files (about 25 MB) download once into persistent state. Inference uses
+The isolated, pinned Essentia runtime is prepared in persistent state on
+first analysis work, not bundled in the Docker image. Its five verified model
+files (about 25 MB) also download once into persistent state. Inference uses
 one CPU at lower priority and at most 180 seconds of each track. Audio never
 leaves the server. Retagging and album changes reuse cached measurements; tag
 publication keeps the existing path and encoded audio, with crash recovery.
