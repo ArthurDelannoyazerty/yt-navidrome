@@ -34,6 +34,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
  && uv pip install --python /opt/audio-analysis/bin/python \
       --only-binary=:all: -r requirements-audio-analysis.txt
 
+# A single verified FFmpeg/ffprobe pair and fpcalc replace Debian's full
+# video/display/graphics dependency tree. CI exercises these same binaries.
+FROM python-builder AS multimedia-builder
+COPY tools/install_media_tools.py ./
+RUN python install_media_tools.py /opt/media-tools
+
 FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
@@ -42,8 +48,10 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     AUDIO_ANALYSIS_PYTHON=/opt/audio-analysis/bin/python UV_PYTHON_DOWNLOADS=never \
     UV_CACHE_DIR=/data/state/uv-cache TZ=Europe/Paris
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg libchromaprint-tools ca-certificates tzdata \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 libgomp1 libatomic1 \
  && rm -rf /var/lib/apt/lists/*
+COPY --from=multimedia-builder /opt/media-tools/bin/ /usr/local/bin/
+COPY --from=multimedia-builder /opt/media-tools/licenses/ /usr/local/share/licenses/yt-navidrome/
 COPY --from=ghcr.io/denoland/deno:bin-2.9.5 /deno /usr/local/bin/deno
 COPY --from=app-builder /app/.venv /app/.venv
 COPY --from=downloader-builder /opt/ytdlp /opt/ytdlp
@@ -53,6 +61,14 @@ WORKDIR /app
 COPY beets.yaml ./
 COPY src/ ./src/
 COPY tools/ ./tools/
+# Verify the actual final image, including a conventional download conversion,
+# ffprobe and pyacoustid's standalone fpcalc backend (no provider requests).
+RUN ffmpeg -nostdin -v error -f lavfi -i "sine=frequency=440:duration=12" -c:a aac -y /tmp/media-smoke.m4a \
+ && ffmpeg -nostdin -v error -i /tmp/media-smoke.m4a -map 0:a:0 -c:a libopus -y /tmp/media-smoke.opus \
+ && test "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 /tmp/media-smoke.opus)" = opus \
+ && fpcalc -version \
+ && python -c "import acoustid; duration, fingerprint = acoustid.fingerprint_file('/tmp/media-smoke.opus', maxlength=8, force_fpcalc=True); assert duration > 0 and fingerprint" \
+ && rm /tmp/media-smoke.m4a /tmp/media-smoke.opus
 RUN /opt/spotdl/bin/python /app/src/spotdl_bridge.py smoke --output /tmp/spotdl-smoke.json \
  && rm /tmp/spotdl-smoke.json
 RUN /opt/audio-analysis/bin/python /app/src/audio_analysis_engine.py probe \
