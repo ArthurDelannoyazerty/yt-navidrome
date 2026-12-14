@@ -1367,7 +1367,7 @@ async function loadSystem(background = true) {
     ["Last yt-dlp update", data.last_update ? `${data.last_update.status}${data.last_update.error ? `: ${data.last_update.error}` : ""}` : "Bundled runtime"],
     ["spotDL", data.spotdl?.version || data.spotdl?.error || "Not installed"],
     ["Next spotDL update", when(data.spotdl_next_update)],
-    ["Last spotDL update", data.spotdl_last_update ? `${data.spotdl_last_update.status}${data.spotdl_last_update.error ? `: ${data.spotdl_last_update.error}` : ""}` : "Bundled runtime"],
+    ["Last spotDL update", data.spotdl_last_update ? `${data.spotdl_last_update.status}${data.spotdl_last_update.error ? `: ${data.spotdl_last_update.error}` : ""}` : (data.spotdl?.ready === false ? "Prepared on first use" : "Persistent or configured runtime")],
   ];
   $("runtime").replaceChildren(...values.flatMap(([label, value]) => [node("dt", label), node("dd", value)]));
   $("update").disabled = $("rollback").disabled = data.last_update?.status === "RUNNING";

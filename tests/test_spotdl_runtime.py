@@ -171,3 +171,80 @@ def test_audio_search_accepts_only_single_youtube_targets(db, monkeypatch, youtu
     monkeypatch.setattr(runtime, "_request", request)
     with pytest.raises(ValueError):
         asyncio.run(runtime.resolve_audio(TRACK, lambda *args: None))
+
+
+def test_lazy_initial_runtime_is_installed_once_and_reopened(db, monkeypatch):
+    import managed_runtime
+
+    monkeypatch.delenv("SPOTDL_PYTHON", raising=False)
+    monkeypatch.setattr(managed_runtime.shutil, "which", lambda command: "/usr/bin/uv")
+    installs, requests = [], []
+
+    async def install(args, report, **kwargs):
+        installs.append([str(arg) for arg in args])
+        if args[1] == "venv":
+            python = Path(args[-1]) / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+
+    async def bridge(args, report, **kwargs):
+        mode = args[2]
+        requests.append(mode)
+        data = ({"schema_version": 1, "ok": True, "mode": "smoke", "version": "4.6.0"}
+                if mode == "smoke" else snapshot_data(version="4.6.0"))
+        atomic_json(Path(args[args.index("--output") + 1]), data)
+
+    monkeypatch.setattr(managed_runtime, "run_process", install)
+    monkeypatch.setattr(spotdl_runtime, "run_process", bridge)
+    report = lambda *args: None
+
+    async def check():
+        runtime = SpotDLRuntime(db)
+        assert not runtime.active()["ready"]
+        assert not runtime.installed()
+        assert not runtime.bootstrap.folder.exists()
+        assert installs == requests == []
+        # An old active pointer is recoverable even after the bundled venv
+        # disappears. Concurrent first requests share one installation.
+        atomic_json(runtime.active_file, {"python": "/opt/spotdl/bin/python", "version": "4.6.0 (bundled)"})
+        await asyncio.gather(runtime._request("scan", PLAYLIST, report),
+                             runtime._request("scan", PLAYLIST, report))
+        assert runtime.installed() and runtime.active()["ready"]
+        assert len(installs) == 2
+        assert requests == ["smoke", "scan", "scan"]
+        reopened = SpotDLRuntime(db)
+        assert reopened.installed()
+        await reopened._request("scan", PLAYLIST, report)
+        assert len(installs) == 2
+        assert requests == ["smoke", "scan", "scan", "smoke", "scan"]
+
+    asyncio.run(check())
+
+
+def test_initial_runtime_failure_has_shared_retry_cooldown(db, monkeypatch):
+    monkeypatch.delenv("SPOTDL_PYTHON", raising=False)
+    runtime = SpotDLRuntime(db)
+    calls = []
+
+    async def fail(*args):
+        calls.append(True)
+        raise RuntimeError("install failed")
+
+    monkeypatch.setattr(runtime.bootstrap, "ensure", fail)
+    with pytest.raises(DeferredOperation, match="Could not prepare"):
+        asyncio.run(runtime._request("scan", PLAYLIST, lambda *args: None))
+    assert not runtime.active_file.exists() and not runtime.installed()
+    with pytest.raises(DeferredOperation, match="retry the initial"):
+        asyncio.run(runtime._request("resolve", TRACK, lambda *args: None))
+    assert calls == [True]
+
+
+def test_configured_and_updated_runtimes_bypass_bootstrap(db, monkeypatch):
+    monkeypatch.setenv("SPOTDL_PYTHON", sys.executable)
+    runtime = SpotDLRuntime(db)
+    assert runtime.installed()
+    assert asyncio.run(runtime._ensure_active(lambda *args: None))["python"] == sys.executable
+    pointer = {"python": sys.executable, "version": "updated"}
+    atomic_json(runtime.active_file, pointer)
+    assert asyncio.run(runtime._ensure_active(lambda *args: None)) == pointer
+    assert not runtime.bootstrap.folder.exists()

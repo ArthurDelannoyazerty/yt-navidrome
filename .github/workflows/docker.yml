@@ -73,6 +73,35 @@ jobs:
           test "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$RUNNER_TEMP/ci-audio-smoke.opus")" = opus
       - run: python -m pip install uv
       - run: uv sync --frozen --extra test
+      - name: Smoke-test on-demand Spotify runtime
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src uv run python - <<'PY'
+          import asyncio, os
+          from pathlib import Path
+          from store import Store
+          from spotdl_runtime import SpotDLRuntime
+
+          store = Store(Path(os.environ["RUNNER_TEMP"]) / "spotdl-bootstrap-check" / "state.sqlite")
+          store.init()
+
+          def report(level, message):
+              print(f"{level}: {message}", flush=True)
+
+          async def check():
+              first = SpotDLRuntime(store)
+              assert not first.installed() and not first.bootstrap.folder.exists()
+              active = await first._ensure_active(report)
+              assert first.installed() and active["ready"]
+              second = SpotDLRuntime(store)
+              assert second.installed()
+              assert (await second._ensure_active(report))["python"] == active["python"]
+              print("Verified initial spotDL runtime installation and persistent reuse")
+
+          asyncio.run(check())
+          PY
       # The model manifest pins every weight's size and SHA-256. The engine
       # re-verifies restored weights before using them; cache hits do not
       # bypass validation. No application state or credentials are cached.

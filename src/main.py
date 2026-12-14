@@ -632,7 +632,7 @@ def create_app(store=None, start_workers=True):
             "last_update": store.setting("downloader_update"),
             "next_update": store.setting("next_downloader_update"),
             "spotdl_last_update": store.setting("spotdl_update"),
-            "spotdl_next_update": store.setting("next_spotdl_update"),
+            "spotdl_next_update": store.setting("next_spotdl_update") if pipeline.spotdl.installed() else None,
             "beets": "2.14.1",
             "schema": SCHEMA_VERSION,
         }

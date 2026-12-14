@@ -14,6 +14,7 @@ from pathlib import Path
 
 from common import ROOT, atomic_json
 from http_policy import ApiDeferred, HttpPolicy
+from managed_runtime import ManagedRuntime
 from runtime import DeferredOperation, ProcessError, run_process
 from state_machines import UPDATE, prepare_update, transition_setting, cooldown_state
 
@@ -27,24 +28,92 @@ class SpotDLRuntime:
         self.active_file = self.root / "active.json"
         self.lock = asyncio.Lock()
         self.in_use: dict[str, int] = {}
+        self.bootstrap = ManagedRuntime(self.root / "bootstrap", ROOT.parent / "requirements-spotdl.txt",
+                                        name="spotDL", binary_only=False)
+
+    def _bootstrap_status(self):
+        ready = self.bootstrap.ready()
+        return {"python": str(self.bootstrap.python),
+                "version": "4.6.0 (persistent)" if ready else "4.6.0 (on demand)",
+                "ready": ready}
+
+    def _pinned_pointer(self, value):
+        # The previous image could save its bundled interpreter in either
+        # active.json or previous.json. Recreate that same initial version.
+        if (not isinstance(value, dict) or not isinstance(value.get("python"), str)
+                or value.get("version") not in {"4.6.0", "4.6.0 (bundled)",
+                                               "4.6.0 (persistent)", "4.6.0 (on demand)"}):
+            return False
+        path = Path(value["python"])
+        return (path == Path("/opt/spotdl/bin/python")
+                or (path.name == "python" and path.parent.name == "bin"
+                    and path.parent.parent.name.startswith("pinned-")
+                    and path.parent.parent.parent == self.bootstrap.folder.parent))
 
     def active(self):
         if self.active_file.is_file():
             value = json.loads(self.active_file.read_text())
+            if self._pinned_pointer(value):
+                return self._bootstrap_status()
             if (not isinstance(value, dict) or not isinstance(value.get("python"), str)
                     or not value["python"] or not Path(value["python"]).is_file()
                     or not isinstance(value.get("version"), str) or not value["version"]):
                 raise RuntimeError("Active spotDL runtime is missing; use Maintenance → Update spotDL to repair it")
             return value
-        return {"python": os.getenv("SPOTDL_PYTHON", "/opt/spotdl/bin/python"),
-                "version": "4.6.0 (bundled)"}
+        configured = os.getenv("SPOTDL_PYTHON")
+        if configured and configured != "/opt/spotdl/bin/python":
+            return {"python": configured, "version": "4.6.0 (configured)"}
+        return self._bootstrap_status()
+
+    def installed(self):
+        try:
+            active = self.active()
+            return bool(active.get("ready", Path(active["python"]).is_file()))
+        except (ValueError, RuntimeError, KeyError, OSError):
+            return False
+
+    async def _prepare_bootstrap(self, report):
+        async def verify(python):
+            smoke = await self._request("smoke", None, report, runtime={"python": str(python)})
+            if smoke.get("version") != "4.6.0":
+                raise RuntimeError("Initial spotDL runtime returned an unexpected version")
+        await self.bootstrap.ensure(verify, report)
+        return self._bootstrap_status()
+
+    async def _ensure_active(self, report):
+        active = self.active()
+        if active["python"] != str(self.bootstrap.python):
+            return active
+        if self.bootstrap.ready() and self.bootstrap.checked:
+            return active
+        # Share the update/rollback lock so initial installation and a
+        # manually requested update never compete to select an interpreter.
+        async with self.lock:
+            active = self.active()
+            if active["python"] != str(self.bootstrap.python):
+                return active
+            if self.bootstrap.ready() and self.bootstrap.checked:
+                return active
+            cooldown = self.store.setting("spotdl_bootstrap_cooldown", 0)
+            if cooldown_state(cooldown, time.time()) == "WAITING":
+                raise DeferredOperation("Waiting to retry the initial spotDL installation", retry_at=cooldown)
+            try:
+                await self._prepare_bootstrap(report)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                until = time.time() + 300
+                self.store.set_setting("spotdl_bootstrap_cooldown", until)
+                raise DeferredOperation(f"Could not prepare spotDL runtime: {exc}", retry_at=until) from exc
+            self.store.set_setting("spotdl_bootstrap_cooldown", 0)
+            return self.active()
 
     async def _request(self, mode, url, report, *, runtime=None):
         if mode != "smoke":
             cooldown = self.store.setting(f"spotdl_{mode}_cooldown", 0)
             if cooldown_state(cooldown, time.time()) == "WAITING":
                 raise DeferredOperation("Waiting for the shared Spotify provider cooldown", retry_at=cooldown)
-        runtime = runtime or self.active()
+        runtime = runtime or await self._ensure_active(report)
         python = runtime["python"]
         if not Path(python).is_file():
             raise RuntimeError("spotDL is not installed. Use Maintenance → Update spotDL or rebuild the container")
@@ -146,7 +215,7 @@ class SpotDLRuntime:
             try:
                 try:
                     previous = self.active()
-                    if not Path(previous["python"]).is_file():
+                    if not self.installed():
                         previous = None
                 except (ValueError, RuntimeError, KeyError):
                     report("WARNING", "Replacing an invalid active spotDL pointer")
@@ -197,8 +266,13 @@ class SpotDLRuntime:
                 raise ValueError("No previous spotDL runtime is available")
             previous = json.loads(previous_file.read_text())
             if (not isinstance(previous, dict) or not isinstance(previous.get("python"), str)
-                    or not previous["python"] or not Path(previous["python"]).is_file()
+                    or not previous["python"]
                     or not isinstance(previous.get("version"), str) or not previous["version"]):
+                raise ValueError("Previous spotDL runtime is missing; install a fresh update instead")
+            if self._pinned_pointer(previous):
+                report = lambda level, message: self.store.event(level, message, target="spotdl-update")
+                previous = await self._prepare_bootstrap(report)
+            elif not Path(previous["python"]).is_file():
                 raise ValueError("Previous spotDL runtime is missing; install a fresh update instead")
             current = self.active()
             atomic_json(self.active_file, previous)

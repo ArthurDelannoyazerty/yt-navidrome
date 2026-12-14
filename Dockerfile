@@ -17,13 +17,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
  && uv pip install --python /opt/ytdlp/bin/python --prerelease=allow \
       "yt-dlp[default]" "tenacity>=9,<10"
 
-# Spotify only discovers metadata and candidate URLs. Its dependency versions
-# must never change the working yt-dlp downloader or API/beets environment.
-FROM python-builder AS spotdl-builder
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv venv --python /usr/local/bin/python /opt/spotdl \
- && uv pip install --python /opt/spotdl/bin/python "spotdl==4.6.0"
-
 # A single verified FFmpeg/ffprobe pair and fpcalc replace Debian's full
 # video/display/graphics dependency tree. CI exercises these same binaries.
 FROM python-builder AS multimedia-builder
@@ -34,7 +27,7 @@ FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     INGESTOR_STATE_DIR=/data/state NAVIDROME_LIB_DIR=/data/library \
-    YTDLP_PYTHON=/opt/ytdlp/bin/python SPOTDL_PYTHON=/opt/spotdl/bin/python \
+    YTDLP_PYTHON=/opt/ytdlp/bin/python \
     UV_PYTHON_DOWNLOADS=never \
     UV_CACHE_DIR=/data/state/uv-cache TZ=Europe/Paris
 RUN apt-get update \
@@ -45,11 +38,10 @@ COPY --from=multimedia-builder /opt/media-tools/licenses/ /usr/local/share/licen
 COPY --from=ghcr.io/denoland/deno:bin-2.9.5 /deno /usr/local/bin/deno
 COPY --from=app-builder /app/.venv /app/.venv
 COPY --from=downloader-builder /opt/ytdlp /opt/ytdlp
-COPY --from=spotdl-builder /opt/spotdl /opt/spotdl
 WORKDIR /app
-# The optional Essentia runtime is installed only by the analysis worker,
-# into versioned persistent state; never download it during API startup.
-COPY beets.yaml requirements-audio-analysis.txt ./
+# Optional analysis and Spotify runtimes are installed on demand into
+# versioned persistent state; never download them during API startup.
+COPY beets.yaml requirements-audio-analysis.txt requirements-spotdl.txt ./
 COPY src/ ./src/
 COPY tools/ ./tools/
 # Verify the actual final image, including a conventional download conversion,
@@ -60,8 +52,6 @@ RUN ffmpeg -nostdin -v error -f lavfi -i "sine=frequency=440:duration=12" -c:a a
  && fpcalc -version \
  && python -c "import acoustid; duration, fingerprint = acoustid.fingerprint_file('/tmp/media-smoke.opus', maxlength=8, force_fpcalc=True); assert duration > 0 and fingerprint" \
  && rm /tmp/media-smoke.m4a /tmp/media-smoke.opus
-RUN /opt/spotdl/bin/python /app/src/spotdl_bridge.py smoke --output /tmp/spotdl-smoke.json \
- && rm /tmp/spotdl-smoke.json
 RUN useradd -m -u 1000 pipeline \
  && mkdir -p /data/state /data/library \
  && chown -R pipeline:pipeline /data /home/pipeline
