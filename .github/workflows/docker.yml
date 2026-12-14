@@ -170,10 +170,35 @@ jobs:
             type=ref,event=tag
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
+      - name: Measure published baseline image
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Record the platform digest, so a change to latest cannot silently
+          # change the comparison. No baseline image layers need downloading.
+          manifest="$(timeout 45s docker buildx imagetools inspect --raw "$image:latest")"
+          if jq -e 'has("manifests")' >/dev/null <<<"$manifest"; then
+            digest="$(jq -er '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' <<<"$manifest")"
+            manifest="$(timeout 45s docker buildx imagetools inspect --raw "$image@$digest")"
+          else
+            digest="$(timeout 45s docker buildx imagetools inspect "$image:latest" | awk '/^Digest:/{print $2; exit}')"
+          fi
+          jq -c --arg digest "$digest" '{image:"published",digest:$digest,compressed_layer_bytes:([.layers[].size]|add),layers:(.layers|length)}' <<<"$manifest"
+      - name: Start build timer
+        id: build_timer
+        shell: bash
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
+          # Export a real compressed candidate for size comparison on PRs,
+          # without publishing any experimental image to the registry.
+          outputs: ${{ github.event_name == 'pull_request' && 'type=oci,dest=/tmp/yt-navidrome-ci.tar,compression=gzip' || '' }}
           pull: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -181,3 +206,35 @@ jobs:
             DOWNLOADER_BUILD=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Report build duration and candidate image size
+        shell: bash
+        env:
+          BUILD_STARTED: ${{ steps.build_timer.outputs.started }}
+        run: |
+          set -euo pipefail
+          echo "BUILD_SECONDS=$(( $(date +%s) - BUILD_STARTED ))"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            python3 - /tmp/yt-navidrome-ci.tar <<'PY'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1], "r:") as archive:
+              def read(name):
+                  return json.load(archive.extractfile(name))
+              def blob(descriptor):
+                  algorithm, digest = descriptor["digest"].split(":", 1)
+                  return read(f"blobs/{algorithm}/{digest}")
+              def walk(index):
+                  for entry in index["manifests"]:
+                      doc = blob(entry)
+                      if "manifests" in doc:
+                          yield from walk(doc)
+                      elif "layers" in doc and "config" in doc:
+                          config = blob(doc["config"])
+                          if config.get("os") == "linux" and config.get("architecture") == "amd64":
+                              yield entry, doc
+              [(entry, manifest)] = list(walk(read("index.json")))
+              print(json.dumps({"image": "candidate", "digest": entry["digest"],
+                                "compressed_layer_bytes": sum(layer["size"] for layer in manifest["layers"]),
+                                "layers": len(manifest["layers"])}))
+          PY
+            rm /tmp/yt-navidrome-ci.tar
+          fi

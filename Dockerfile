@@ -1,11 +1,15 @@
-FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim AS builder
+FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim AS python-builder
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
+
+# Keep expensive, pinned dependencies independent of the nightly downloader.
+FROM python-builder AS app-builder
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
 # The downloader is isolated so nightly yt-dlp updates never alter the API/beets venv.
+FROM python-builder AS downloader-builder
 ARG DOWNLOADER_BUILD=initial
 RUN --mount=type=cache,target=/root/.cache/uv \
     echo "$DOWNLOADER_BUILD" \
@@ -15,6 +19,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Spotify only discovers metadata and candidate URLs. Its dependency versions
 # must never change the working yt-dlp downloader or API/beets environment.
+FROM python-builder AS spotdl-builder
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --python /usr/local/bin/python /opt/spotdl \
  && uv pip install --python /opt/spotdl/bin/python "spotdl==4.6.0"
@@ -22,6 +27,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # CPU music analysis has a pinned, isolated environment. Its NumPy/TensorFlow
 # dependencies cannot change the matching/downloading runtimes. Model weights
 # are fetched once, with pinned checksums, into persistent state at runtime.
+FROM python-builder AS audio-analysis-builder
 COPY requirements-audio-analysis.txt ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --python /usr/local/bin/python /opt/audio-analysis \
@@ -39,10 +45,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg libchromaprint-tools ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/denoland/deno:bin-2.9.5 /deno /usr/local/bin/deno
-COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /opt/ytdlp /opt/ytdlp
-COPY --from=builder /opt/spotdl /opt/spotdl
-COPY --from=builder /opt/audio-analysis /opt/audio-analysis
+COPY --from=app-builder /app/.venv /app/.venv
+COPY --from=downloader-builder /opt/ytdlp /opt/ytdlp
+COPY --from=spotdl-builder /opt/spotdl /opt/spotdl
+COPY --from=audio-analysis-builder /opt/audio-analysis /opt/audio-analysis
 WORKDIR /app
 COPY beets.yaml ./
 COPY src/ ./src/
