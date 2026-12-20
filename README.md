@@ -630,3 +630,42 @@ Back up importer state, actual music, and Navidrome's own database, then run the
 move-only migration with the importer and Navidrome stopped. Verify that the
 Navidrome scan preserves song IDs and playlist/rating history before acknowledging
 and enabling album corrections. Do not attempt the migration with the old image.
+
+### Clear album assignments for one library
+
+Use an image that includes this tool. Stop the importer and run the tool with
+the app's state and library mounts. Replace `admin` with the importer user.
+Both modes require exclusive access to `instance.lock` and refuse an
+unfinished stable-path migration.
+
+```sh
+docker compose stop ingestor
+docker compose run --rm --no-deps ingestor python /app/tools/clear_albums.py --user admin --dry-run
+```
+
+Check `to_clear`, the locked, busy and unsafe skip counts, and `backup_bytes`.
+The default is a dry run. Only use `--apply` to clear **all eligible assignments
+for this user**. The tool checks the files again on each run.
+
+```sh
+docker compose run --rm --no-deps ingestor python /app/tools/clear_albums.py --user admin --apply
+docker compose start ingestor
+```
+
+For a local installation, run `python tools/clear_albums.py --user admin --dry-run`
+in the project environment with `INGESTOR_STATE_DIR` and `NAVIDROME_LIB_DIR`
+set to the app's paths. Replace `--dry-run` with `--apply` after reviewing the counts.
+
+Each change keeps the same UUID path and encoded audio, removes release tags,
+and updates Beets. Run a Navidrome quick scan afterwards. Cleared recordings
+return to unassigned Album review. Any matching **No Album Found** decision
+still applies.
+
+Keep the printed change IDs. The tool saves each original file at
+`<state>/album-undo/<user>/<change_id>/previous.opus`. Use **Undo** in Album
+history while the track is unchanged. For older entries, submit the user and
+change ID to `POST /api/catalogue/album-undo` as
+`{"user_id":"admin","change_id":"<change_id>"}`. Changes commit one at a time.
+After an interruption, restart the importer to recover the in-flight job.
+Completed changes remain in place. Stop the importer again and repeat the dry
+run to review the remaining assignments.
