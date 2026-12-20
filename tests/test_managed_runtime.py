@@ -1,5 +1,6 @@
 """An optional runtime is only visible after a verified, complete install."""
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,27 @@ def test_failed_smoke_does_not_activate_new_runtime_or_delete_old_one(tmp_path, 
         assert first.ready() and not second.folder.exists()
 
     asyncio.run(exercise())
+
+
+def test_uv_uses_private_runtime_scratch_and_cleans_up_on_failure(tmp_path, monkeypatch):
+    req, _ = fixture(tmp_path, monkeypatch)
+    runtime = managed.ManagedRuntime(tmp_path / "state", req, name="analysis")
+    monkeypatch.setenv("TMPDIR", "/small-tmp")
+    scratch = []
+
+    async def run(args, report, *, env, timeout):
+        path = Path(env["TMPDIR"])
+        assert path.is_dir() and path.parent == runtime.folder.parent
+        assert os.environ["TMPDIR"] == "/small-tmp" and env["PATH"] == os.environ["PATH"]
+        scratch.append(path)
+        if args[1] == "pip":
+            (path / "partial-wheel").touch()
+            raise RuntimeError("installation interrupted")
+
+    monkeypatch.setattr(managed, "run_process", run)
+    with pytest.raises(RuntimeError, match="installation interrupted"):
+        asyncio.run(runtime.ensure(verify, report))
+    assert len(scratch) == 2 and all(not path.exists() for path in scratch)
 
 
 def test_corrupt_cached_runtime_is_verified_and_repaired(tmp_path, monkeypatch):

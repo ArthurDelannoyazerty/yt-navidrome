@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
 import sys
 import sysconfig
+import tempfile
 import time
 
 from common import atomic_json
@@ -71,12 +73,17 @@ class ManagedRuntime:
             self.discard()
             report('INFO', 'Preparing persistent ' + self.name + ' runtime')
             try:
-                await run_process([uv, 'venv', '--python', sys._base_executable, self.folder], report, timeout=120)
-                args = [uv, 'pip', 'install', '--python', self.python, '--no-cache', '--link-mode=copy']
-                if self.binary_only:
-                    args.append('--only-binary=:all:')
-                args.extend(['-r', self.requirements])
-                await run_process(args, report, timeout=600)
+                # With --no-cache uv unpacks large wheels in TMPDIR. Keep
+                # that scratch space on the runtime volume for these children.
+                with tempfile.TemporaryDirectory(dir=self.folder.parent, prefix='uv-') as tmp:
+                    env = {**os.environ, 'TMPDIR': tmp}
+                    await run_process([uv, 'venv', '--python', sys._base_executable, self.folder],
+                                      report, env=env, timeout=120)
+                    args = [uv, 'pip', 'install', '--python', self.python, '--no-cache', '--link-mode=copy']
+                    if self.binary_only:
+                        args.append('--only-binary=:all:')
+                    args.extend(['-r', self.requirements])
+                    await run_process(args, report, env=env, timeout=600)
                 await verify(self.python)
                 atomic_json(self.marker, {'fingerprint': self.fingerprint, 'installed_at': time.time()})
                 self.checked = True

@@ -20,6 +20,7 @@ import common
 from common import atomic_json, sha256_file, utcnow
 from runtime import ProcessError, run_process
 
+PREPARE_DELAYS = (300, 600, 1800, 3600)
 ELIGIBLE = """t.health='AVAILABLE' AND a.state='CURRENT'
  AND t.file_path=a.path AND t.temporary_candidate_sha256 IS NULL
  AND (COALESCE(t.mbid,'')<>'' OR t.metadata_source='source')"""
@@ -120,7 +121,7 @@ class AudioAnalysis:
                        'message': 'The local analysis worker initializes automatically.',
                        'version': self.engine_version}
         self.prepared = False
-        self.prepare_after = 0.0
+        self._reset_prepare_backoff()
         self.stopping = None
 
     def recover(self):
@@ -226,6 +227,10 @@ class AudioAnalysis:
             raise process_error
         return result
 
+    def _reset_prepare_backoff(self):
+        self.prepare_after = 0.0
+        self.prepare_failures = 0
+
     async def prepare(self):
         if self.prepared:
             return True
@@ -242,14 +247,16 @@ class AudioAnalysis:
             await self.command('prepare', self.root / 'setup', timeout=900)
             self.engine.update(available=True,status='ready',message='Local models are ready. Audio stays on this server.')
             self.prepared = True
-            self.prepare_after = 0
+            self._reset_prepare_backoff()
             return True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             from store import redact
             self.engine.update(available=False,status='blocked',message=redact(exc)[-2000:])
-            self.prepare_after = time.time() + 300
+            delay = PREPARE_DELAYS[min(self.prepare_failures, len(PREPARE_DELAYS) - 1)]
+            self.prepare_failures += 1
+            self.prepare_after = time.time() + delay
             return False
 
     async def audio_hash(self, path):
@@ -380,7 +387,7 @@ class AudioAnalysis:
                     if time.monotonic() >= next_seed or self.wake.is_set():
                         self.wake.clear()
                         await asyncio.to_thread(self.seed)
-                        next_seed = time.monotonic() + 30
+                        next_seed = time.monotonic() + 300
                     await asyncio.to_thread(self.enqueue_publication)
                     queued = await asyncio.to_thread(self.candidate)
                     if queued and await self.prepare():
@@ -407,7 +414,7 @@ class AudioAnalysis:
             params.append(track_id)
         count = self.store.execute("""UPDATE audio_analysis_tracks SET state='queued',attempts=0,
             retry_at=0,error=NULL WHERE """+where+" AND state IN ('failed','blocked')",params)
-        self.prepare_after = 0
+        self._reset_prepare_backoff()
         self.wake.set()
         return {'queued':count,'message':'Automatic analysis will retry; existing audio is retained.'}
 
