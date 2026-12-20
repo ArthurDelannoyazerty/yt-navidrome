@@ -158,11 +158,12 @@ RELEASE_TAGS = {
 }
 
 
-def clear_release_tags(path: str | Path, album_override: str | None = None):
+def clear_release_tags(path: str | Path, album_override: str | None = None, *, clear_original=False):
     """Strip unverified edition tags but honor an explicit manual album title."""
     audio = OggOpus(str(path))
     for key in list(audio):
-        if key in RELEASE_TAGS or key.startswith("musicbrainz_album"):
+        if (key in RELEASE_TAGS or key.startswith("musicbrainz_album")
+                or clear_original and key in {"originalalbum", "originalalbumartist"}):
             del audio[key]
     if album_override and album_override.strip():
         audio["album"] = [album_override.strip()]

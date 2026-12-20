@@ -15,6 +15,27 @@ from pathlib import Path
 
 from common import LIBRARY, atomic_copy, sha256_file, utcnow
 
+# album_changes.release_id is NOT NULL, including on existing installations.
+# This history label cannot collide with a release UUID. Tracks always use NULL.
+CLEAR_RELEASE = "cleared"
+
+
+def _target_release(change):
+    return None if change["release_id"] == CLEAR_RELEASE else change["release_id"]
+
+
+def stable_album_slot(track_id, user_id, path):
+    """Require the exact UUID slot, including every directory below the library."""
+    try:
+        identity = uuid.UUID(track_id)
+        if track_id not in (str(identity), identity.hex):
+            return False
+        expected = LIBRARY.resolve() / user_id / "audio" / (track_id + ".opus")
+        return path == str(expected) and expected.is_file() and expected.resolve() == expected
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS album_previews (
  token TEXT PRIMARY KEY, user_id TEXT NOT NULL, release_id TEXT NOT NULL,
@@ -60,8 +81,9 @@ class AlbumManager:
     def require_migration_complete(self):
         """Refuse album retagging during the move-only Navidrome checkpoint."""
         journal = self.store.path.parent / "stable-path-migration.json"
-        if journal.is_file():
-            state = json.loads(journal.read_text(encoding="utf-8")).get("state")
+        if journal.exists() or journal.is_symlink():
+            contents = json.loads(journal.read_text(encoding="utf-8"))
+            state = contents.get("state") if isinstance(contents, dict) else None
             if state != "COMPLETE":
                 raise ValueError(f"Stable-path migration is not acknowledged ({state}); album edits are disabled")
 
@@ -282,7 +304,7 @@ class AlbumManager:
                 raise ValueError("Only completed, unreverted album changes can be undone")
             track = con.execute("SELECT release_id,mbid,current_asset_id FROM tracks WHERE user_id=? AND id=?", (user_id, row["track_id"])).fetchone()
             asset = con.execute("SELECT sha256,path FROM assets WHERE id=? AND state='CURRENT'", (row["asset_id"],)).fetchone()
-            if not track or track["release_id"] != row["release_id"] or track["current_asset_id"] != row["asset_id"] or not asset or asset["sha256"] != row["after_sha"] or asset["path"] != row["path"]:
+            if not track or track["release_id"] != _target_release(row) or track["current_asset_id"] != row["asset_id"] or not asset or asset["sha256"] != row["after_sha"] or asset["path"] != row["path"]:
                 raise ValueError("The track changed after this album update; cannot restore older tags safely")
             if row["new_recording_id"] is not None and track["mbid"] != row["new_recording_id"]:
                 raise ValueError("The recording identity changed after the album update")
@@ -364,9 +386,32 @@ class AlbumManager:
             audio[key] = [str(part) for part in value] if isinstance(value, list) else [str(value)]
         audio.save()
 
+    def _check_clear(self, change):
+        """Revalidate the slot and reservations on publication, worker recovery and undo."""
+        track = self.store.one("""SELECT t.release_id,a.sha256 FROM tracks t
+            JOIN assets a ON a.id=t.current_asset_id AND a.track_id=t.id AND a.state='CURRENT'
+            WHERE t.id=? AND t.user_id=? AND t.health='AVAILABLE' AND t.operation_state='IDLE'
+              AND t.mbid=? AND a.id=? AND a.path=? AND t.file_path=a.path
+              AND NOT EXISTS (
+                SELECT 1 FROM jobs j LEFT JOIN album_changes c ON j.kind='album' AND j.target=c.id
+                WHERE j.state IN ('PENDING','RUNNING') AND j.user_id=t.user_id AND (
+                    j.target=t.id OR (j.kind='track' AND json_extract(j.payload,'$.mode')='merge_local'
+                        AND json_extract(j.payload,'$.target_id')=t.id)
+                    OR (c.track_id=t.id AND c.id<>?)))""",
+            (change["track_id"], change["user_id"], change["old_recording_id"],
+             change["asset_id"], change["path"], change["id"]))
+        if not track or not stable_album_slot(change["track_id"], change["user_id"], change["path"]):
+            raise ValueError("Current recording is busy or its stable audio slot changed")
+        if change["status"] in {"QUEUED", "PREPARED"} and (
+                track["release_id"] != change["old_release_id"] or track["sha256"] != change["expected_sha"]):
+            raise ValueError("Album or asset changed before clearing the assignment")
+
     def prepare(self, change_id, user_id, mode):
         self.require_migration_complete()
         change = self._load_change(change_id, user_id)
+        clearing = change["release_id"] == CLEAR_RELEASE
+        if clearing:
+            self._check_clear(change)
         destination, backup, staged = self._paths(change)
         if self.store.one(
             "SELECT 1 FROM album_track_locks WHERE user_id=? AND track_id=?",
@@ -394,17 +439,28 @@ class AlbumManager:
                     ):
                         raise ValueError("Destination recording is already owned")
                 atomic_copy(destination, backup)
-                atomic_copy(destination, staged)
-                self._retag(staged, json.loads(change["release_tags"]))
+                if clearing:
+                    from source_metadata import clear_release_tags
+                    atomic_copy(backup, staged)
+                    clear_release_tags(staged, clear_original=True)
+                else:
+                    atomic_copy(destination, staged)
+                    self._retag(staged, json.loads(change["release_tags"]))
                 after_sha = sha256_file(staged)
                 with self.store.db() as con:
                     con.execute("BEGIN IMMEDIATE")
                     con.execute("""UPDATE album_changes SET status='PREPARED',backup_path=?,after_sha=?
                         WHERE id=? AND status='QUEUED'""", (str(backup), after_sha, change_id))
                 change = self._load_change(change_id, user_id)
+            if clearing and (not backup.is_file() or sha256_file(backup) != change["expected_sha"]):
+                raise ValueError("Original audio backup is unavailable or corrupted")
             if digest == change["expected_sha"]:
                 if not staged.is_file() or sha256_file(staged) != change["after_sha"]:
                     raise ValueError("Prepared album metadata is missing or changed")
+                if clearing:
+                    if sha256_file(destination) != digest:
+                        raise ValueError("Original audio changed while clearing the assignment")
+                    os.utime(staged, None)
                 atomic_copy(staged, destination)
             elif digest != change["after_sha"]:
                 raise ValueError("External audio change detected during album update")
@@ -418,7 +474,7 @@ class AlbumManager:
                 raise ValueError("Original audio backup is unavailable or corrupted")
             if digest == change["after_sha"]:
                 track = self.store.owned("tracks", change["track_id"], user_id)
-                if track["release_id"] != change["release_id"]:
+                if track["release_id"] != _target_release(change):
                     raise ValueError("Album was changed again; cannot undo safely")
                 if change["new_recording_id"] is not None:
                     if track["mbid"] != change["new_recording_id"]:
@@ -463,7 +519,7 @@ class AlbumManager:
                 return
             if mode == "apply" and (track["release_id"] != change["old_release_id"] or asset["sha256"] != change["expected_sha"]):
                 raise ValueError("Track album or asset changed during album update")
-            if mode == "undo" and (track["release_id"] != change["release_id"] or asset["sha256"] != change["after_sha"]):
+            if mode == "undo" and (track["release_id"] != _target_release(change) or asset["sha256"] != change["after_sha"]):
                 raise ValueError("Track changed since album assignment; undo refused")
             identity_change = (change["new_recording_id"] is not None and
                                change["new_recording_id"] != change["old_recording_id"])
@@ -480,7 +536,7 @@ class AlbumManager:
             con.execute("UPDATE assets SET sha256=?,size_bytes=?,mtime_ns=? WHERE id=?",
                         (expected, stat.st_size, stat.st_mtime_ns, change["asset_id"]))
             con.execute("UPDATE tracks SET release_id=?,mbid=?,beets_id=?,updated_at=? WHERE id=?",
-                        (change["release_id"] if mode == "apply" else change["old_release_id"],
+                        (_target_release(change) if mode == "apply" else change["old_release_id"],
                          next_identity if change["new_recording_id"] is not None else track["mbid"],
                          beets_id if beets_id is not None else track["beets_id"], now, change["track_id"]))
             if identity_change:
