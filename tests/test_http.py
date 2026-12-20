@@ -52,6 +52,15 @@ def test_bounded_retry_uses_shared_spacing(db, clock):
     assert calls[1] - calls[0] >= 5
     assert deferred.value.retry_at >= clock[0] + 59.9
     assert session.get_adapter(request.url).max_retries.total == 0
+    events = db.rows("SELECT level FROM events WHERE message LIKE 'musicbrainz.org: HTTP 503%' ORDER BY id")
+    assert [row["level"] for row in events] == ["WARNING", "ERROR"]
+
+
+def test_musicbrainz_503_with_long_cooldown_is_immediately_deferred(db, clock):
+    request = requests.Request("GET", "https://musicbrainz.org/ws/2/recording").prepare()
+    with pytest.raises(ApiDeferred, match="HTTP 503"):
+        HttpPolicy(db).send(lambda *a, **kw: response(503, retry_after=120), requests.Session(), request)
+    assert db.rows("SELECT level FROM events WHERE message LIKE '%HTTP 503%'") == [{"level": "ERROR"}]
 
 
 def test_long_retry_after_pauses_instead_of_hammering(db, clock):

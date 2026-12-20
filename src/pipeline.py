@@ -410,9 +410,10 @@ class Pipeline:
     def queue_receipt_followup(self, receipt: dict | None):
         if not receipt:
             return False
-        from artwork_jobs import queue_merge_followup
-        queue_merge_followup(self.store, receipt)
         result = receipt.get("result") or {}
+        if result.get("artwork_pending"):
+            from artwork_jobs import queue_merge_followup
+            queue_merge_followup(self.store, receipt)
         source_id = result.get("source_id")
         origin_id = result.get("reingest_origin_id")
         if not source_id or not origin_id:

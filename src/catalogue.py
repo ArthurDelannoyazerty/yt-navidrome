@@ -364,10 +364,11 @@ class Catalogue:
                     "scopes": [dict(r) for r in scopes], "relations": [dict(r) for r in related],
                     "tracks": [dict(r) for r in tracks]}
 
-    def _queue_scope(self, con, kind, identity, section, *, force=False, priority=100):
+    def _queue_scope(self, con, kind, identity, section, *, force=False, priority=100, scopes=None):
         """Add a single follow-up to the durable paginated queue, transactionally."""
         key = f"{kind}:{identity}:{section}"
-        existing = con.execute("SELECT * FROM scopes WHERE scope_key=?", (key,)).fetchone()
+        existing = (scopes.get(key) if scopes is not None else
+                    con.execute("SELECT * FROM scopes WHERE scope_key=?", (key,)).fetchone())
         if existing and existing["state"] in {"PENDING", "RUNNING"}:
             if priority < existing["priority"]:
                 con.execute("UPDATE scopes SET priority=? WHERE scope_key=?",
@@ -454,12 +455,15 @@ class Catalogue:
 
     def index_recordings(self, recording_ids):
         """Queue a whole library in one SQLite transaction without HTTP calls."""
-        valid = sorted({_id(value) for value in recording_ids if _id(value)})
+        valid = sorted({identity for value in recording_ids if (identity := _id(value))})
         queued = 0
         with self.db() as con:
+            scopes = {row["scope_key"]: row for row in con.execute("""
+                SELECT scope_key,state,priority,last_complete_at FROM scopes
+                WHERE kind='recording'""")} if valid else {}
             for identity in valid:
                 for section in ("lookup", "release"):
-                    queued += self._queue_scope(con, "recording", identity, section)
+                    queued += self._queue_scope(con, "recording", identity, section, scopes=scopes)
         return {"recordings": len(valid), "new_requests": queued,
                 "note": "One request at a time, cached and resumable; no library-wide recomputation."}
 

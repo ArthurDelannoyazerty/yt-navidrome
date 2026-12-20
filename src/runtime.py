@@ -36,10 +36,11 @@ class SourceAccessError(RuntimeError):
     """An individual video requires intervention, not an automatic retry."""
 
 
-async def run_process(args, report, *, cwd=None, timeout=1800):
+async def run_process(args, report, *, cwd=None, env=None, timeout=1800):
     proc = await asyncio.create_subprocess_exec(
         *map(str, args),
         cwd=cwd,
+        env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         start_new_session=True,

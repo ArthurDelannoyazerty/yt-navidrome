@@ -378,6 +378,37 @@ def test_analysis_prepares_managed_runtime_only_when_requested(db, monkeypatch):
     assert calls == ["probe", "prepare"]
 
 
+def test_prepare_backoff_caps_and_retry_api_resets_it(db, monkeypatch):
+    from types import SimpleNamespace
+    import audio_analysis
+    from main import create_app
+
+    monkeypatch.delenv("AUDIO_ANALYSIS_PYTHON", raising=False)
+    app = create_app(db, start_workers=False)
+    analysis = app.state.audio_analysis
+    now = 0
+    attempts = []
+
+    async def fail(verify, report):
+        attempts.append(now)
+        raise OSError("no space left")
+
+    monkeypatch.setattr(analysis.runtime, "ensure", fail)
+    monkeypatch.setattr(audio_analysis, "time", SimpleNamespace(time=lambda: now))
+    with TestClient(app) as client:
+        for count, delay in enumerate((300, 600, 1800, 3600, 3600), start=1):
+            now = analysis.prepare_after
+            assert not asyncio.run(analysis.prepare())
+            assert analysis.prepare_after == now + delay
+            now += delay - 1
+            assert not asyncio.run(analysis.prepare())
+            assert len(attempts) == count
+        assert client.post("/api/audio-analysis/retry", json={"user_id": "admin"}).status_code == 200
+        assert analysis.wake.is_set()
+        assert not asyncio.run(analysis.prepare())
+        assert len(attempts) == 6 and analysis.prepare_after == now + 300
+
+
 def test_analysis_explicit_interpreter_bypasses_managed_install(db, monkeypatch):
     import sys
     monkeypatch.setenv("AUDIO_ANALYSIS_PYTHON", sys.executable)

@@ -265,6 +265,8 @@ CREATE TABLE IF NOT EXISTS operation_receipts (
 );
 CREATE INDEX IF NOT EXISTS operation_receipt_user
  ON operation_receipts(user_id, completed_at);
+CREATE INDEX IF NOT EXISTS operation_receipt_finalized
+ ON operation_receipts(completed_at DESC) WHERE finalized_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -296,6 +298,16 @@ CREATE TABLE IF NOT EXISTS quota (
  day TEXT PRIMARY KEY,
  used INTEGER NOT NULL
 );
+"""
+
+# SQLite maintains membership when a receipt is finalized or its artwork flag
+# is consumed. Keep the query predicate identical so it can use the sparse index.
+RECEIPT_FOLLOWUP = """finalized_at IS NOT NULL AND CASE WHEN json_valid(result) THEN
+ (json_extract(result, '$.reingest_origin_id') <> '' OR json_extract(result, '$.artwork_pending') = 1)
+ END"""
+SCHEMA += f"""
+CREATE INDEX IF NOT EXISTS operation_receipt_followup
+ ON operation_receipts(completed_at DESC) WHERE {RECEIPT_FOLLOWUP};
 """
 
 DROP_ORDER = [
@@ -1153,15 +1165,17 @@ class Store:
             con.execute("UPDATE operation_receipts SET finalized_at=? WHERE operation_id=?", (utcnow(), operation_id))
 
     def receipts_with_followups(self):
-        rows = self.rows(
-            "SELECT * FROM operation_receipts WHERE finalized_at IS NOT NULL ORDER BY completed_at DESC LIMIT 2000"
-        )
-        result = []
+        # Keep the existing recovery window: old split receipts retain their
+        # origin id indefinitely. Check only index rowids before reading JSON.
+        rows = self.rows(f"""
+            SELECT * FROM operation_receipts INDEXED BY operation_receipt_followup
+            WHERE {RECEIPT_FOLLOWUP} AND rowid IN (
+                SELECT rowid FROM operation_receipts WHERE finalized_at IS NOT NULL
+                ORDER BY completed_at DESC LIMIT 2000
+            ) ORDER BY completed_at DESC""")
         for row in rows:
-            row["result"] = json.loads(row["result"] or "{}")
-            if row["result"].get("reingest_origin_id") or row["result"].get("artwork_pending"):
-                result.append(row)
-        return result
+            row["result"] = json.loads(row["result"])
+        return rows
 
     def claim(self, *, skip_tracks: bool = False, ready_artwork=None):
         """Claim due work; leave *previously identified-stage* tracks on hold.

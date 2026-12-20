@@ -301,7 +301,8 @@ class HttpPolicy:
                     self.failures.append(f"{host}: HTTP {status}")
                 return response
             delay = max(retry_delay(response.headers.get("Retry-After")), 2 ** (attempt + 1) + random.random())
-            if host == "musicbrainz.org" and status == 503:
+            mb_503 = host == "musicbrainz.org" and status == 503
+            if mb_503:
                 # MusicBrainz uses HTTP 503 for IP/application/global throttling,
                 # often without Retry-After. Do not probe again after only 2s
                 # when the whole provider is already under pressure.
@@ -312,10 +313,11 @@ class HttpPolicy:
                 # the metadata worker again without useful new information.
                 delay = max(delay, 120.0)
             self.store.defer_api(host, time.time() + delay)
-            self.report("ERROR", f"{host}: HTTP {status}; attempt {attempt + 1}/3, cooldown {delay:.1f}s")
+            defer = attempt == 2 or delay > 60 or (mb_503 and attempt >= 1)
+            level = "WARNING" if mb_503 and not defer else "ERROR"
+            self.report(level, f"{host}: HTTP {status}; attempt {attempt + 1}/3, cooldown {delay:.1f}s")
             response.close()
-            if (attempt == 2 or delay > 60 or
-                    (host == "musicbrainz.org" and status == 503 and attempt >= 1)):
+            if defer:
                 # Preserve the *actual* 503 in the durable retry reason. Otherwise
                 # the next slot check turns the failure into a misleading "waiting"
                 # error, allowing repeated provider failures to masquerade as
