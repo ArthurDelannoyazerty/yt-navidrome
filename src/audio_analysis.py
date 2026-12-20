@@ -151,14 +151,16 @@ class AudioAnalysis:
         with self.store.db() as con:
             con.execute('BEGIN IMMEDIATE')
             self.reconcile_publications(con)
+            analysis_by_track = {row['track_id']: row for row in con.execute("""
+                SELECT track_id,state,revision,engine_version,metadata_pending,retry_at,
+                       metadata_version,metadata_checked_at FROM audio_analysis_tracks""")}
             tracks = con.execute(TRACK_SELECT + ' WHERE ' + ELIGIBLE +
-                                 " AND t.operation_state='IDLE' ORDER BY t.id").fetchall()
+                                 " AND t.operation_state='IDLE' ORDER BY t.id")
             for record in tracks:
                 track = dict(record)
                 if not track['asset_sha']:
                     continue
-                current = con.execute('SELECT * FROM audio_analysis_tracks WHERE track_id=?',
-                                      (track['id'],)).fetchone()
+                current = analysis_by_track.get(track['id'])
                 rev = revision(track)
                 if current is None:
                     con.execute("""INSERT INTO audio_analysis_tracks
@@ -335,6 +337,10 @@ class AudioAnalysis:
     def enqueue_publication(self):
         """Only one short publication at a time; user operations keep priority."""
         with self.store.db() as con:
+            ready = """FROM audio_analysis_tracks e JOIN tracks t ON t.id=e.track_id
+                WHERE e.state='analyzed' AND t.operation_state='IDLE'"""
+            if not con.execute("SELECT 1 " + ready + " LIMIT 1").fetchone():
+                return False
             con.execute('BEGIN IMMEDIATE')
             if con.execute("""SELECT 1 FROM jobs WHERE state IN ('PENDING','RUNNING')
                 AND json_extract(payload,'$.mode')='audio_analysis' LIMIT 1""").fetchone():
@@ -343,8 +349,7 @@ class AudioAnalysis:
                 (state='PENDING' AND cancel_requested=0 AND not_before<=?) LIMIT 1""",
                 (time.time(),)).fetchone():
                 return False  # don't reserve a user's track behind a busy queue
-            entries = con.execute("""SELECT e.* FROM audio_analysis_tracks e JOIN tracks t ON t.id=e.track_id
-                WHERE e.state='analyzed' AND t.operation_state='IDLE' ORDER BY e.updated_at LIMIT 100""").fetchall()
+            entries = con.execute("SELECT e.* " + ready + " ORDER BY e.updated_at LIMIT 100").fetchall()
             for entry in entries:
                 track = con.execute(TRACK_SELECT+' WHERE t.id=? AND '+ELIGIBLE,(entry['track_id'],)).fetchone()
                 if not track or revision(dict(track)) != entry['revision']:
@@ -388,7 +393,7 @@ class AudioAnalysis:
                     from store import redact
                     self.engine.update(status='blocked',message=redact(exc)[-2000:])
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=2)
+                await asyncio.wait_for(self.wake.wait(), timeout=5)
             except TimeoutError:
                 pass
 

@@ -99,7 +99,7 @@ def install_artwork_routes(app, store):
                     stat = path.stat()
                     if (v and v == asset["sha256"] and stat.st_size == asset["size_bytes"]
                             and stat.st_mtime_ns == asset["mtime_ns"]):
-                        cache_control = "private, max-age=300"
+                        cache_control = "private, max-age=604800, immutable"
                 else:
                     picture.save(output, "JPEG", quality=92)
                 content = output.getvalue()

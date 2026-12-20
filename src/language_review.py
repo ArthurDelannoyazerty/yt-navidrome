@@ -396,6 +396,10 @@ class LanguageReview:
 
     def reconcile(self):
         with self.store.db() as con:
+            # A change can still need aggregation after its last member finished or was removed.
+            if not con.execute("""SELECT 1 FROM language_changes WHERE status='processing'
+                UNION ALL SELECT 1 FROM language_change_members WHERE status='processing' LIMIT 1""").fetchone():
+                return
             con.execute('BEGIN IMMEDIATE')
             for member in con.execute("""SELECT m.id,j.state,j.error FROM language_change_members m
                 LEFT JOIN jobs j ON j.id=m.job_id WHERE m.status='processing'""").fetchall():
@@ -450,6 +454,10 @@ class LanguageReview:
     def dispatch(self):
         self.reconcile()
         with self.store.db() as con:
+            waiting = """FROM language_change_members m JOIN language_changes c ON c.id=m.change_id
+                WHERE m.status='waiting' AND c.status='processing'"""
+            if not con.execute("SELECT 1 " + waiting + " LIMIT 1").fetchone():
+                return False
             con.execute('BEGIN IMMEDIATE')
             active = con.execute("SELECT state,not_before FROM jobs WHERE kind='track' "
                                  "AND state IN ('PENDING','RUNNING') "
@@ -460,9 +468,7 @@ class LanguageReview:
             if len(active) >= 8 or any(job['state'] == 'RUNNING' or job['not_before'] <= time.time()
                                        for job in active):
                 return False
-            candidates = con.execute("""SELECT m.* FROM language_change_members m
-                JOIN language_changes c ON c.id=m.change_id
-                WHERE m.status='waiting' AND c.status='processing' ORDER BY c.updated_at,c.id,m.id""").fetchall()
+            candidates = con.execute("SELECT m.* " + waiting + " ORDER BY c.updated_at,c.id,m.id").fetchall()
             for member in candidates:
                 track = con.execute(TRACK_SELECT + ' WHERE t.id=? AND t.user_id=? AND ' + ELIGIBLE,
                                     (member['track_id'], member['user_id'])).fetchone()
@@ -513,6 +519,6 @@ class LanguageReview:
             except Exception as exc:
                 self.store.event('ERROR', 'Language review worker: ' + redact(exc), target='language-review')
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=1)
+                await asyncio.wait_for(self.wake.wait(), timeout=5)
             except TimeoutError:
                 pass

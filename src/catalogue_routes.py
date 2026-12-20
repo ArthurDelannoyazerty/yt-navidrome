@@ -140,7 +140,7 @@ async def cache_worker(catalogue, stopping):
                 logging.exception("Automatic MusicBrainz recording indexing failed")
             next_local_scan = time.monotonic() + 60
         if not await asyncio.to_thread(catalogue.has_ready_work):
-            await asyncio.sleep(2)
+            await asyncio.sleep(5)
             continue
         # Catalogue and Approval share a small background request allowance
         # when the ingestion queue is busy. Neither worker can monopolize the

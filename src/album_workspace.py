@@ -322,7 +322,6 @@ class AlbumWorkspace:
     def apply(self, user_id, token):
         self.store.require_user(user_id)
         self.manager.require_migration_complete()
-        self.manager._require_completed_migration()
         with self.store.db() as con:
             con.execute("BEGIN IMMEDIATE")
             preview = con.execute(
