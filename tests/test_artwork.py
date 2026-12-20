@@ -314,15 +314,21 @@ def test_current_thumbnail_is_small_square_owned_and_read_only(db, audio, monkey
     before = path.read_bytes()
     with TestClient(create_app(db, start_workers=False)) as client:
         url = f"/api/tracks/{track['id']}/artwork/current/image"
-        response = client.get(url, params={"user_id": "admin", "thumbnail": "true", "v": digest})
+        params = {"user_id": "admin", "thumbnail": "true", "v": digest}
+        response = client.get(url, params=params)
         assert response.status_code == 200 and response.headers["content-type"] == "image/jpeg"
         assert Image.open(io.BytesIO(response.content)).size == (96, 96)
         assert len(response.content) < 12000
-        assert response.headers["cache-control"] == "private, max-age=300"
-        full = client.get(url, params={"user_id": "admin"})
+        assert response.headers["cache-control"] == "private, max-age=604800, immutable"
+        stale = client.get(url, params={**params, "v": "outdated"})
+        assert stale.status_code == 200 and stale.headers["cache-control"] == "no-store"
+        full = client.get(url, params={"user_id": "admin", "v": digest})
         assert Image.open(io.BytesIO(full.content)).size != (96, 96)
         assert len(full.content) > len(response.content)
         assert full.headers["cache-control"] == "no-store"
+        db.update("assets", track["current_asset_id"], mtime_ns=stat.st_mtime_ns - 1)
+        changed = client.get(url, params=params)
+        assert changed.status_code == 200 and changed.headers["cache-control"] == "no-store"
         assert client.get(url, params={"user_id": "guest", "thumbnail": "true"}).status_code == 404
     assert path.read_bytes() == before
 

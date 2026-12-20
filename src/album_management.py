@@ -57,13 +57,6 @@ class AlbumManager:
                 if name not in cols:
                     con.execute("ALTER TABLE album_changes ADD COLUMN " + name + " TEXT")
 
-    def _require_completed_migration(self):
-        journal = self.store.path.parent / "stable-path-migration.json"
-        if journal.is_file():
-            phase = json.loads(journal.read_text()).get("state")
-            if phase != "COMPLETE":
-                raise ValueError("Navidrome stable-path scan not acknowledged: " + str(phase))
-
     def require_migration_complete(self):
         """Refuse album retagging during the move-only Navidrome checkpoint."""
         journal = self.store.path.parent / "stable-path-migration.json"
@@ -109,7 +102,6 @@ class AlbumManager:
                 persist=True, recording_overrides=None):
         self.require_migration_complete()
         self.store.require_user(user_id)
-        self._require_completed_migration()
         try:
             release_id = str(uuid.UUID(release_id))
         except (TypeError, ValueError, AttributeError):
@@ -178,7 +170,6 @@ class AlbumManager:
     def apply(self, user_id, preview_token):
         self.require_migration_complete()
         self.store.require_user(user_id)
-        self._require_completed_migration()
         with self.store.db() as con:
             con.execute("BEGIN IMMEDIATE")
             preview = con.execute("SELECT * FROM album_previews WHERE token=? AND user_id=?",
@@ -374,7 +365,7 @@ class AlbumManager:
         audio.save()
 
     def prepare(self, change_id, user_id, mode):
-        self._require_completed_migration()
+        self.require_migration_complete()
         change = self._load_change(change_id, user_id)
         destination, backup, staged = self._paths(change)
         if self.store.one(

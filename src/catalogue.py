@@ -100,6 +100,7 @@ class Catalogue:
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
         con.execute("PRAGMA busy_timeout=30000")
+        con.execute("PRAGMA temp_store=MEMORY")
         try:
             with con:
                 yield con

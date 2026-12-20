@@ -918,7 +918,7 @@ class ApprovalPrefetch:
                     await asyncio.sleep(min(10, remaining_pause))
                     continue
                 if not await asyncio.to_thread(self.has_ready_work):
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(5)
                     continue
                 wait = await asyncio.to_thread(self.store.reserve_musicbrainz_background)
                 if wait > 0:
@@ -926,7 +926,7 @@ class ApprovalPrefetch:
                     continue
                 job = await asyncio.to_thread(self.claim)
                 if not job:
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(5)
                     continue
                 try:
                     await self.process(job)

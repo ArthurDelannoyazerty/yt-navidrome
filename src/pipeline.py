@@ -1275,7 +1275,7 @@ class Pipeline:
             job = self.store.claim(skip_tracks=skip_tracks, ready_artwork=preparation.prime())
             if not job:
                 sleep_for = (min(5.0, max(0.5, pause_until - time.time() - 4.0))
-                             if skip_tracks and not preparation.tasks else 0.2 if preparation.tasks else 0.5)
+                             if skip_tracks and not preparation.tasks else 0.2 if preparation.tasks else 2.0)
                 await asyncio.sleep(sleep_for)
                 continue
             payload = json.loads(job["payload"])
@@ -1362,6 +1362,7 @@ class Pipeline:
         task.add_done_callback(self.children.discard)
 
     async def schedule(self):
+        next_prune = None
         while not self.stopping.is_set():
             try:
                 now = time.time()
@@ -1396,9 +1397,14 @@ class Pipeline:
                             SCHEDULE.send("DUE", "dispatch")
                             self.store.enqueue("integrity", user["name"], user["name"], {"mode": "verify"})
                             self.store.set_setting(key, now + integrity_hours * 3600)
-                self.store.execute("DELETE FROM events WHERE id < (SELECT COALESCE(MAX(id),0)-20000 FROM events)")
-                self.store.execute("DELETE FROM state_transition_log WHERE id < (SELECT COALESCE(MAX(id),0)-20000 FROM state_transition_log)")
-                self.store.execute("DELETE FROM jobs WHERE state='DONE' AND id < (SELECT COALESCE(MAX(id),0)-2000 FROM jobs)")
+                if next_prune is None:
+                    next_prune = self.store.setting("next_history_prune", 0)
+                if now >= next_prune:
+                    next_prune = now + 3600
+                    self.store.set_setting("next_history_prune", next_prune)
+                    self.store.execute("DELETE FROM events WHERE id < (SELECT COALESCE(MAX(id),0)-20000 FROM events)")
+                    self.store.execute("DELETE FROM state_transition_log WHERE id < (SELECT COALESCE(MAX(id),0)-20000 FROM state_transition_log)")
+                    self.store.execute("DELETE FROM jobs WHERE state='DONE' AND id < (SELECT COALESCE(MAX(id),0)-2000 FROM jobs)")
             except Exception:
                 self.store.event("ERROR", traceback.format_exc(), target="scheduler")
             await asyncio.sleep(30)
