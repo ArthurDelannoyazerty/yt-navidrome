@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS entities (
  changed_at TEXT NOT NULL, PRIMARY KEY(kind,id)
 );
 CREATE INDEX IF NOT EXISTS entity_names ON entities(kind,name);
+CREATE TABLE IF NOT EXISTS album_display (
+ kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
+ PRIMARY KEY(kind,id), FOREIGN KEY(kind,id) REFERENCES entities(kind,id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS album_display_changed AFTER UPDATE OF data ON entities
+WHEN OLD.data <> NEW.data BEGIN
+ DELETE FROM album_display WHERE kind=NEW.kind AND id=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS links (
  source_kind TEXT NOT NULL, source_id TEXT NOT NULL,
  target_kind TEXT NOT NULL, target_id TEXT NOT NULL, relation TEXT NOT NULL,
@@ -436,6 +444,13 @@ class Catalogue:
                     priority=10 if rid in focused else 120))
         return {"known": len(ids), "new_requests": new}
 
+    def prefetch_album_names(self, release, group):
+        """Enrich older non-Latin cache entries once through the normal lookup queue."""
+        with self.db() as con:
+            for kind, identity in (("release", release), ("release-group", group)):
+                if identity:
+                    self._queue_scope(con, kind, identity, "lookup", priority=14)
+
     def prefetch_album_families(self, group_ids, *, focused_ids=()):
         """Discover editions of relevant release groups through the durable queue.
 
@@ -488,9 +503,9 @@ class Catalogue:
         page = scope["cursor"]
         if section == "lookup":
             includes = {"artist": "aliases+artist-rels+work-rels",
-                        "recording": "artist-credits+releases+work-rels+isrcs",
-                        "release": "recordings+artist-credits+release-groups",
-                        "release-group": "artist-credits", "work": "artist-rels+recording-rels"}
+                        "recording": "artist-credits+releases+work-rels+isrcs+aliases",
+                        "release": "recordings+artist-credits+release-groups+aliases",
+                        "release-group": "artist-credits+aliases", "work": "artist-rels+recording-rels"}
             data = self.request(f"/{kind}/{identity}", {"inc": includes[kind]})
             records = [data]
             completed = True
@@ -677,14 +692,24 @@ class Catalogue:
                 "note": "Coverage is descriptive evidence, not probability or permission to alter existing tags."}
 
     def release_assignment(self, release_id, recording_id):
+        return self.release_assignments(release_id, [recording_id]).get(recording_id)
+
+    def release_assignments(self, release_id, recording_ids):
+        """Decode release and artist credits just once for a multi-track preview."""
+        from localized_names import album_title
+        wanted = set(recording_ids)
         with self.db() as con:
-            row = con.execute("""SELECT t.*, r.name AS album,r.data AS release_json
-                FROM release_tracks t JOIN entities r ON r.kind='release' AND r.id=t.release_id
-                WHERE t.release_id=? AND t.recording_id=? ORDER BY t.medium,t.position LIMIT 1""",
-                (release_id, recording_id)).fetchone()
+            row = con.execute("SELECT data,name AS album FROM entities WHERE kind='release' AND id=?",
+                              (release_id,)).fetchone()
             if not row:
-                return None
-            release = json.loads(row["release_json"])
+                return {}
+            release = json.loads(row["data"])
+            group = release.get("release-group") or {}
+            if group.get("id"):
+                cached = con.execute("SELECT data FROM entities WHERE kind='release-group' AND id=?",
+                                     (group["id"],)).fetchone()
+                if cached:
+                    group = json.loads(cached["data"])
             credits = release.get("artist-credit") or []
             english_credit = []
             for item in credits:
@@ -702,16 +727,21 @@ class Catalogue:
                         if alias and alias != (json.loads(cached_artist["data"]).get("name") or ""):
                             credited = alias
                 english_credit.append(credited + str(item.get("joinphrase") or ""))
-            return {"release_id": release_id, "recording_id": recording_id,
-                    "album": preferred_english_name(release),
+            base = {"release_id": release_id,
+                    "album": album_title(release, group),
                     "native_album": str(release.get("title") or row["album"]),
                     "album_artist": "".join(english_credit),
                     "native_album_artist": artist_credit(release),
                     "date": release.get("date"), "release_group_id": (release.get("release-group") or {}).get("id"),
                     "album_artist_ids": [credit["artist"]["id"] for credit in release.get("artist-credit") or []
                                          if isinstance(credit, dict) and isinstance(credit.get("artist"), dict)
-                                         and _id(credit["artist"].get("id"))],
-                    "medium": row["medium"], "position": row["position"], "track_id": row["track_id"]}
+                                         and _id(credit["artist"].get("id"))]}
+            assignments = {}
+            for pos in con.execute("""SELECT recording_id, medium, position, track_id FROM release_tracks
+                                     WHERE release_id=? ORDER BY medium,position""", (release_id,)):
+                if pos["recording_id"] in wanted:
+                    assignments.setdefault(pos["recording_id"], {**base, **dict(pos)})
+            return assignments
 
     def graph(self, user_id, *, view="downloaded", kinds=None, query="", focus_id=None, limit=180):
         self.store.require_user(user_id)

@@ -96,12 +96,15 @@ def commit_result(store, track, asset, payload, manifest, stat, refreshed=None):
                 (analysis_revision(new), manifest["after"], track["id"], track["user_id"],
                  analysis_revision(old), manifest["before"]))
         result = manifest["artwork"]
+        if payload.get("album_change") and not result.get("unresolved") and not result.get("retained"):
+            from album_covers import link_undo
+            link_undo(con, track, payload["album_change"], manifest["before"], manifest["after"])
         previous = con.execute("SELECT mode,candidate_id,framing FROM artwork_preferences WHERE track_id=? AND user_id=?",
                                (track["id"], track["user_id"])).fetchone()
         wanted = tuple(result.get(k) for k in ("mode", "candidate_id", "framing"))
         # No-op/unresolved jobs must not manufacture a new preference or
         # invalidate the gallery revision just to record a check.
-        if not result.get("unresolved") and (previous is None or tuple(previous) != wanted):
+        if not result.get("unresolved") and not result.get("retained") and (previous is None or tuple(previous) != wanted):
             Artwork.record(con, track, result)
         con.execute("UPDATE tracks SET beets_id=COALESCE(?,beets_id),operation_state=?,operation_kind=?,operation_error=?,updated_at=? WHERE id=?",
                     ((refreshed or {}).get("beets_id"), payload["previous_state"], payload["previous_kind"], payload["previous_error"], utcnow(), track["id"]))

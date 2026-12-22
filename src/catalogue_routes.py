@@ -5,6 +5,11 @@ import asyncio
 import logging
 import time
 from typing import Literal
+from uuid import UUID
+from fastapi.responses import StreamingResponse
+from album_progress import AlbumEvents
+
+AlbumView = Literal["all", "albums", "pairs", "singles", "pending"]
 from pydantic import BaseModel, Field
 from fastapi import BackgroundTasks, Query, Response
 
@@ -48,8 +53,15 @@ class AlbumCompareInput(BaseModel):
 
 
 class AlbumPlanInput(BaseModel):
+    artwork_policy: Literal["keep", "auto", "missing"] = "auto"
+    anchor: str | None = Field(default=None, max_length=128)
     user_id: str = Field(min_length=1, max_length=64)
     decisions: list[dict] = Field(min_length=1, max_length=500)
+
+
+class AlbumCoverInput(BaseModel):
+    user_id: str = Field(min_length=1, max_length=64)
+    artwork_policy: Literal["auto", "missing"]
 
 
 class AlbumNotFoundClear(BaseModel):
@@ -180,6 +192,33 @@ def install_catalogue_routes(app, store, pipeline):
     app.state.catalogue = catalogue
     app.state.album_manager = albums
     pipeline.album_manager = albums
+    pipeline.album_events = events = AlbumEvents(clusters)
+    cover_slots = asyncio.Semaphore(3)
+
+    @app.get("/api/albums/events")
+    def album_stream(user_id: str):
+        store.require_user(user_id)
+        return StreamingResponse(events.stream(user_id), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    def cover_bytes(release):
+        from album_covers import preview_cover
+        import requests
+        with catalogue.db() as con:
+            if not con.execute("SELECT 1 FROM entities WHERE kind='release' AND id=?", (release,)).fetchone():
+                return None
+        try:
+            return preview_cover(store, release)
+        except (ValueError, OSError, requests.RequestException):
+            return None
+
+    @app.get("/api/albums/cover/{release_id}")
+    async def edition_cover(release_id: UUID):
+        async with cover_slots:
+            raw = await asyncio.to_thread(cover_bytes, str(release_id))
+        if not raw:
+            return Response(status_code=404, headers={"Cache-Control": "private, max-age=300"})
+        return Response(raw, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
     @app.get("/api/catalogue/search")
     async def search(user_id: str, kind: str = "artist", q: str = Query("", max_length=2048),
@@ -355,7 +394,7 @@ def install_catalogue_routes(app, store, pipeline):
                        user_id: str, include_assigned: bool = False,
                        q: str = Query("", max_length=2048),
                        focus_id: str | None = None, refresh: bool = False,
-                       detail_only: bool = False, lean: bool = False,
+                       detail_only: bool = False, lean: bool = False, view: AlbumView = "all",
                        offset: int | None = Query(None, ge=0),
                        limit: int = Query(60, ge=1, le=200)):
         # A standard DevTools Server-Timing header reveals whether latency is
@@ -363,7 +402,7 @@ def install_catalogue_routes(app, store, pipeline):
         started = time.perf_counter()
         timings = {}
         result = clusters.list(
-            user_id, include_assigned=include_assigned, query=q,
+            user_id, include_assigned=include_assigned, query=q, view=view,
             focus_id=focus_id, background_tasks=background_tasks,
             use_cache=True, force_refresh=refresh, detail_only=detail_only,
             lean=lean, offset=offset, limit=limit, timing=timings,
@@ -384,10 +423,10 @@ def install_catalogue_routes(app, store, pipeline):
 
     @app.get("/api/albums/cluster-edition")
     def album_cluster_edition(background_tasks: BackgroundTasks, user_id: str,
-                              anchor_id: str, release_id: str,
+                              anchor_id: str, release_id: str, view: AlbumView = "all",
                               include_assigned: bool = False):
         return clusters.edition(
-            user_id, anchor_id, release_id, include_assigned=include_assigned,
+            user_id, anchor_id, release_id, include_assigned=include_assigned, view=view,
             background_tasks=background_tasks,
         )
 
@@ -415,15 +454,34 @@ def install_catalogue_routes(app, store, pipeline):
 
     @app.post("/api/albums/plan-preview")
     def album_plan_preview(data: AlbumPlanInput):
-        return workspace.preview(data.user_id, data.decisions)
+        return workspace.preview(data.user_id, data.decisions, artwork_policy=data.artwork_policy,
+                                 anchor=data.anchor, localize=True)
 
     @app.post("/api/albums/plan-apply")
     def album_plan_apply(data: AlbumApply):
-        return workspace.apply(data.user_id, data.preview_token)
+        result = workspace.apply(data.user_id, data.preview_token)
+        events.signal(data.user_id, invalidate=bool(result["marked_not_found"]), wake=True)
+        return result
+
+    @app.post("/api/albums/artwork-preview")
+    def library_artwork_preview(data: AlbumCoverInput):
+        from album_covers import preview_library
+        albums.require_migration_complete()
+        return preview_library(store, data.user_id, data.artwork_policy)
+
+    @app.post("/api/albums/artwork-apply")
+    def library_artwork_apply(data: AlbumApply):
+        from album_covers import apply_library
+        albums.require_migration_complete()
+        result = apply_library(store, data.user_id, data.preview_token)
+        events.signal(data.user_id, wake=True)
+        return result
 
     @app.post("/api/albums/not-found/clear")
     def album_clear_not_found(data: AlbumNotFoundClear):
-        return workspace.clear_not_found(data.user_id, data.track_id)
+        result = workspace.clear_not_found(data.user_id, data.track_id)
+        events.signal(data.user_id, invalidate=True, wake=True)
+        return result
 
     @app.post("/api/catalogue/recommendations")
     def recommendations(data: AlbumSelection):
@@ -439,7 +497,9 @@ def install_catalogue_routes(app, store, pipeline):
 
     @app.post("/api/catalogue/album-retry")
     def retry(data: AlbumUndo):
-        return albums.retry(data.user_id, data.change_id)
+        result = albums.retry(data.user_id, data.change_id)
+        events.signal(data.user_id, invalidate=True, wake=True)
+        return result
 
     @app.get("/api/catalogue/album-history")
     def history(user_id: str):
@@ -447,7 +507,9 @@ def install_catalogue_routes(app, store, pipeline):
 
     @app.post("/api/catalogue/album-undo")
     def undo(data: AlbumUndo):
-        return albums.undo(data.user_id, data.change_id)
+        result = albums.undo(data.user_id, data.change_id)
+        events.signal(data.user_id, invalidate=True, wake=True)
+        return result
 
     @app.post("/api/catalogue/preference")
     def preference(data: PreferenceInput):

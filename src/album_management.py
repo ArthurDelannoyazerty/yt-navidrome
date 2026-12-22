@@ -71,7 +71,8 @@ class AlbumManager:
 
     def init(self):
         with self.store.db() as con:
-            con.executescript(SCHEMA)
+            import album_progress
+            con.executescript(SCHEMA + album_progress.SCHEMA)
             # Existing installations have durable album_changes rows already.
             cols = {r["name"] for r in con.execute("PRAGMA table_info(album_changes)")}
             for name in ("old_recording_id", "new_recording_id"):
@@ -111,6 +112,9 @@ class AlbumManager:
                 return []
             rows = con.execute(f"""SELECT t.id,t.user_id,t.mbid,t.release_id,t.updated_at,
                 t.current_asset_id,t.file_path,t.health,t.operation_state,
+                t.title,t.matched_title,t.metadata_edited,
+                EXISTS(SELECT 1 FROM artwork_preferences ap WHERE ap.track_id=t.id AND ap.user_id=t.user_id
+                       AND ap.mode='manual') AS pinned,
                 a.path,a.sha256,a.state AS asset_state,
                 CASE WHEN locks.track_id IS NULL THEN 0 ELSE 1 END AS album_locked
                 FROM tracks t LEFT JOIN assets a ON a.id=t.current_asset_id
@@ -121,7 +125,8 @@ class AlbumManager:
             return [dict(row) for row in rows]
 
     def preview(self, user_id, release_id, source_ids=(), track_ids=(), *,
-                persist=True, recording_overrides=None):
+                persist=True, recording_overrides=None, localize=False, refresh_art=False,
+                reapply_ids=()):
         self.require_migration_complete()
         self.store.require_user(user_id)
         try:
@@ -135,14 +140,41 @@ class AlbumManager:
         overrides = recording_overrides or {}
         if set(overrides) - {track["id"] for track in tracks}:
             raise ValueError("A recording override is not one of the selected tracks")
+        assignments = self.catalogue.release_assignments(
+            release_id, [overrides.get(t["id"], t["mbid"]) for t in tracks])
+        if localize:
+            from localized_names import has_non_latin_letters, preferred_recording_title
+            with self.catalogue.db() as con:
+                for t in tracks:
+                    current = t["matched_title"] or t["title"]
+                    if (not t["metadata_edited"] and has_non_latin_letters(current)
+                            and t["mbid"] in assignments and overrides.get(t["id"], t["mbid"]) == t["mbid"]):
+                        entity = con.execute("SELECT data FROM entities WHERE kind='recording' AND id=?",
+                                             (t["mbid"],)).fetchone()
+                        recording = json.loads(entity[0]) if entity else {}
+                        title = preferred_recording_title(con, t["mbid"], recording,
+                                                          assigned_release_id=release_id)["title"]
+                        native = str(recording.get("title") or "").strip()
+                        # matched_title is usually "Artist - Title". Keep the
+                        # exact artist prefix, even when it contains a dash.
+                        if (native and has_non_latin_letters(native) and title and not has_non_latin_letters(title)
+                                and (current == native or current.endswith(" - " + native))):
+                            t["translation"] = {"english_title": title, "native_title": native,
+                                "new_matched_title": current[:-len(native)] + title,
+                                "previous_matched_title": t["matched_title"]}
+        active = {r["tid"] for r in self.store.rows("""SELECT CASE WHEN j.kind='track' THEN j.target
+            ELSE c.track_id END AS tid FROM jobs j LEFT JOIN album_changes c ON j.kind='album' AND j.target=c.id
+            WHERE j.user_id=? AND j.kind IN ('track','album') AND j.state IN ('PENDING','RUNNING')""", (user_id,))}
         results = []
         for track in tracks:
             target_recording = overrides.get(track["id"], track["mbid"])
-            tags = self.catalogue.release_assignment(release_id, target_recording) if target_recording else None
+            tags = assignments.get(target_recording)
+            if tags and track.get("translation"):
+                tags = {**tags, **track["translation"]}
             # A recording identity is only replaced when the user explicitly
             # selected this official position. Keep existing song/artist tags.
             if tags and target_recording != track["mbid"]:
-                tags["replace_recording_id"] = target_recording
+                tags = {**tags, "replace_recording_id": target_recording}
             collision = target_recording != track["mbid"] and self.store.one(
                 "SELECT id FROM tracks WHERE user_id=? AND mbid=? AND id<>?",
                 (user_id, target_recording, track["id"]),
@@ -150,13 +182,12 @@ class AlbumManager:
             path = Path(track["path"] or "").resolve() if track.get("path") else None
             user_root = (LIBRARY / user_id).resolve()
             stable = path and path.parent == (user_root / "audio") and path.name == track["id"] + ".opus"
-            existing_job = self.store.one("""SELECT 1 FROM jobs WHERE kind IN ('track','album')
-               AND user_id=? AND state IN ('PENDING','RUNNING') AND
-               (target=? OR target IN (SELECT id FROM album_changes WHERE track_id=?)) LIMIT 1""",
-               (user_id, track["id"], track["id"]))
+            existing_job = track["id"] in active
+            same = track["release_id"] == release_id and track["mbid"] == target_recording
+            cover_only = same and not track.get("translation") and track["id"] not in reapply_ids
             if not tags:
                 status = "INCOMPATIBLE"
-            elif track["release_id"] == release_id and track["mbid"] == target_recording:
+            elif cover_only and (not refresh_art or track["pinned"]):
                 status = "UNCHANGED"
             elif track["album_locked"]:
                 status = "LOCKED"
@@ -169,7 +200,7 @@ class AlbumManager:
             elif not path or not path.is_file() or not track["sha256"] or track["asset_state"] != "CURRENT":
                 status = "UNAVAILABLE"
             else:
-                status = "COMPATIBLE"
+                status = "ARTWORK_ONLY" if cover_only else "COMPATIBLE"
             results.append({"track_id": track["id"], "recording_id": track["mbid"],
                             "target_recording_id": target_recording,
                             "old_release_id": track["release_id"], "status": status,
@@ -183,7 +214,7 @@ class AlbumManager:
                             (token, user_id, release_id, json.dumps(results), utcnow(), time.time() + 1200))
                 con.execute("DELETE FROM album_previews WHERE expires_at<? AND consumed_at IS NOT NULL", (time.time() - 3600,))
         return {"preview_token": token, "release_id": release_id,
-                "album": release["entity"]["name"], "items": results,
+                "album": next((t["album"] for t in assignments.values()), release["entity"]["name"]), "items": results,
                 "can_apply": sum(row["status"] == "COMPATIBLE" for row in results),
                 "note": "Only compatible, explicitly selected album positions are applied. "
                         "A different recording ID is changed reversibly; song title, artist, "
@@ -320,6 +351,8 @@ class AlbumManager:
                 raise ValueError("An operation is already active on this track")
             if not self.store.enqueue("album", change_id, user_id, {"mode": "undo"}, con=con):
                 raise ValueError("An album operation is already active")
+            con.execute("""INSERT INTO album_steps VALUES (?,?,?,?,last_insert_rowid(),?,NULL)""",
+                        (user_id, uuid.uuid4().hex, row["track_id"], change_id, "Undo album change"))
         return {"queued": True, "change_id": change_id}
 
     def retry(self, user_id, change_id):
@@ -335,6 +368,8 @@ class AlbumManager:
             mode = "undo" if row["status"] == "UNDO_PREPARED" else "apply"
             if not self.store.enqueue("album", change_id, user_id, {"mode": mode}, con=con):
                 raise ValueError("The album operation is already queued or running")
+            con.execute("""UPDATE album_steps SET job_id=last_insert_rowid()
+                         WHERE rowid=(SELECT max(rowid) FROM album_steps WHERE change_id=?)""", (change_id,))
             con.execute("UPDATE album_changes SET error=NULL WHERE id=?", (change_id,))
             return {"queued": True, "change_id": change_id, "mode": mode}
 
@@ -377,6 +412,8 @@ class AlbumManager:
                     "musicbrainz_releasegroupid": tags.get("release_group_id"),
                     "musicbrainz_releasetrackid": tags.get("track_id")}
         updates.update({key: value for key, value in optional.items() if value})
+        if tags.get("english_title"):
+            updates.update(title=tags["english_title"], originaltitle=tags["native_title"])
         if tags.get("replace_recording_id"):
             # Beets uses musicbrainz_trackid for the recording MBID. Also
             # synchronize the conventional recordingid tag when present/used.
@@ -445,12 +482,17 @@ class AlbumManager:
                     clear_release_tags(staged, clear_original=True)
                 else:
                     atomic_copy(destination, staged)
-                    self._retag(staged, json.loads(change["release_tags"]))
+                    tags = json.loads(change["release_tags"])
+                    self._retag(staged, tags)
+                    if tags.get("artwork_policy") in {"auto", "missing"}:
+                        from album_covers import apply_cached
+                        apply_cached(self.store, track, staged, tags)
                 after_sha = sha256_file(staged)
                 with self.store.db() as con:
                     con.execute("BEGIN IMMEDIATE")
-                    con.execute("""UPDATE album_changes SET status='PREPARED',backup_path=?,after_sha=?
-                        WHERE id=? AND status='QUEUED'""", (str(backup), after_sha, change_id))
+                    con.execute("""UPDATE album_changes SET status='PREPARED',backup_path=?,after_sha=?,release_tags=?
+                        WHERE id=? AND status='QUEUED'""", (str(backup), after_sha,
+                        change["release_tags"] if clearing else json.dumps(tags), change_id))
                 change = self._load_change(change_id, user_id)
             if clearing and (not backup.is_file() or sha256_file(backup) != change["expected_sha"]):
                 raise ValueError("Original audio backup is unavailable or corrupted")
@@ -539,6 +581,16 @@ class AlbumManager:
                         (_target_release(change) if mode == "apply" else change["old_release_id"],
                          next_identity if change["new_recording_id"] is not None else track["mbid"],
                          beets_id if beets_id is not None else track["beets_id"], now, change["track_id"]))
+            tags = json.loads(change["release_tags"])
+            if tags.get("english_title"):
+                title = tags["new_matched_title"] if mode == "apply" else tags["previous_matched_title"]
+                con.execute("UPDATE tracks SET matched_title=? WHERE id=?", (title, track["id"]))
+            if mode == "apply" and tags.get("applied_cover"):
+                from artwork import Artwork
+                Artwork.record(con, track, tags["applied_cover"])
+            if mode == "undo" and "previous_cover" in tags:
+                from album_covers import restore_preference
+                restore_preference(con, track, change)
             if identity_change:
                 con.execute(
                     """INSERT INTO identity_history(user_id,track_id,previous_mbid,

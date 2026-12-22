@@ -66,15 +66,20 @@ recording-to-release links. Coverage counts show compatibility, not confidence;
 a tiny two-song set may be ambiguous and a large source may mix several albums.
 
 A release must have its complete cached tracklist before a preview can apply it.
-The preview distinguishes `COMPATIBLE`, `UNCHANGED`, `INCOMPATIBLE`,
+The preview distinguishes `COMPATIBLE`, `ARTWORK_ONLY`, `UNCHANGED`, `INCOMPATIBLE`,
 `DUPLICATE_RECORDING`, `LOCKED`, `BUSY`, `UNAVAILABLE`, and
 `NEEDS_STABLE_PATH_MIGRATION`. A fresh token is required to queue edits.
 Album edits are durable, copy-on-write, metadata-only, with byte-exact
 backups. Selecting an official edition track position may replace a local
 recording's MusicBrainz recording MBID as well as its album metadata; the
-previous MBID and original audio tags are saved for undo. Existing title,
-artist, file path and source memberships remain unchanged. Old and new
-SHA-256 digests are recorded.
+previous MBID and original audio tags are saved for undo. For the same
+recording, a verified English title can replace an unedited non-Latin title.
+The shared Language policy checks aliases and official or pseudo-release
+titles for the exact recording. Release titles use explicit English aliases,
+including an alias from a release group with the same native title. Identified
+French album titles stay in French. Native titles remain in ORIGINALTITLE
+and ORIGINALALBUM. Artist, path, source memberships and encoded audio remain
+unchanged. Old and new SHA-256 digests are recorded.
 
 An album preference can be stored for a **source**, but automatic use for future
 compatible recordings is **off by default**. The user must opt in explicitly;
@@ -92,14 +97,17 @@ URLs. Bookmarked family/edition links open the page containing that family.
 Changing pages preserves the selected edition and manual song choices in each
 family for the current browser session; changing library clears those drafts.
 
-The server returns only the current page and focused family. Clicking another
-family or polling its catalogue progress requests detail only, keeping the page
-in the browser. The server reuses prepared family grouping in its existing
-short-lived, library-scoped snapshot; the snapshot is never used to validate an
-album write. **Refresh families** bypasses it and changing an album lock
-invalidates it immediately. Large cached MusicBrainz payloads are projected to
-their display fields for family construction; complete tracklists and relations
-stay available in the catalogue for the exact-edition view.
+The server stores compact display fields in the catalogue and invalidates them
+when an entity changes. On startup it warms the open views for the two largest
+libraries. The browser reuses recent pages and preloads the leading cached
+edition. **Refresh families** bypasses these caches. The worker always checks
+the actual file fingerprint before publishing a change.
+
+The Album tab uses a single event stream per browser and library at
+`/api/albums/events`. Reverse proxies should allow streaming without buffering.
+The stream sends an initial snapshot on reconnect and updates during work.
+The list refreshes when a batch finishes. Pending jobs persist across restarts.
+Catalogue discovery can still refresh an incomplete tracklist separately.
 
 `GET /api/albums/clusters` accepts `offset` (zero-based) and `limit` (default 60,
 maximum 200), and returns `offset`, `limit`, `has_more`, and the filtered
@@ -211,11 +219,14 @@ create family edges. Cached release-group edition browsing discovers sibling
 releases and prioritizes the currently focused family. Unknown recording
 relationships remain standalone until indexed.
 
-All downloaded songs belonging to a family stay visible, even if already
-assigned. The checkbox controls whether previously assigned recordings are
-**preselected**; an explicit check or Select all can still include them.
-Searching a song title finds its family workspaces. These are navigation and
-comparison views, **not** instructions to tag every song with one album.
+Open views omit assigned, locked and reviewed songs. The default **Albums**
+view shows families with at least three open songs, ranked by the best exact
+edition coverage. **Small albums** shows pairs. **Singles** groups isolated
+tracks once per local song with official singles and soundtracks ahead of
+compilations. Batch preview includes only songs with one verified official
+single and no competing cached candidate on that page. **All open families**
+shows the complete open set. **All families including assigned** restores
+assigned tracks for review. The checkbox preselects these tracks.
 
 The three desktop columns scroll independently: cluster navigator, candidate
 edition list, and the selected edition's **complete official MusicBrainz
@@ -241,7 +252,7 @@ Six exact-membership colors describe *exact release membership* and local assign
 - **Green:** downloaded, on this release, and unassigned or already assigned
   to it. Checked by default.
 - **Orange:** downloaded, on this release, but currently assigned to another
-  album. Checked by default; uncheck to avoid that particular move.
+  album. Only preselected when the assigned-song checkbox is enabled.
 - **Red:** no exact-MBID local recording for this official track. It may still
   have a differently identified local copy. Unchecked/disabled.
 - **Gray:** album-locked recording. Unchecked/disabled.
@@ -277,5 +288,20 @@ Music details. The user can correct the album manually and use the per-track
 album lock to prevent unintended future reassignment.
 
 History and per-song undo remain available. Advanced source-specific album
-preferences still apply only to future matching recordings. Album artwork
-continues to be managed by the separate Artwork tool.
+preferences still apply only to future matching recordings.
+
+### Edition artwork
+
+Each edition button shows its own Cover Art Archive image when available.
+Validate Album defaults to replacing automatic images. Options below the
+button also let you keep existing artwork or fill only missing front covers.
+Pinned images are protected. Unavailable edition art leaves existing art in
+place. A cached cover is written with the album tags. Otherwise a follow-up
+job uses the shared artwork queue and extends the album undo fingerprint.
+
+In All families, select an edition and use **Reapply** to review only its
+existing exact assignments. **Review artwork for all assigned albums** checks
+the current library across all filters. It previews counts before confirmation,
+skips stale, busy, locked and pinned tracks, and leaves album and recording IDs
+alone. A standalone artwork update can invalidate an older undo snapshot.
+Use the separate Artwork editor to pin a custom cover.

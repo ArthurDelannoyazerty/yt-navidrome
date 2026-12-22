@@ -137,9 +137,13 @@ def prepare_job(store, job, *, fetch=None):
             raise ValueError("Audio changed externally; verify it before changing artwork")
     with CoverSession(store, lambda level, message: store.event(level, message, user=track["user_id"],
                                                                   target=track["id"])) as session:
-        result, image = service.plan(track, path, repair_shared=True, strict_provider=True,
-                                     release_fetcher=fetch or (lambda release: fetch_cover(session, release)),
-                                     get=session.get)
+        fetcher = fetch or (lambda release: fetch_cover(session, release))
+        if payload.get("album_art"):
+            from album_covers import plan_cover
+            result, image = plan_cover(service, track, path, payload, fetcher)
+        else:
+            result, image = service.plan(track, path, repair_shared=True, strict_provider=True,
+                                         release_fetcher=fetcher, get=session.get)
     if file_signature(path) != signature:
         raise ValueError("Audio changed while preparing artwork; file retained")
     return {"identity": identity, "signature": signature, "artwork": result, "image": image}

@@ -756,6 +756,9 @@ class Store:
             elif job["state"] == "RUNNING":
                 con.execute("UPDATE jobs SET state=?,finished_at=?,error=NULL WHERE id=?",
                             (JOB.send(job["state"], "finish"), utcnow(), job_id))
+                if job["kind"] == "album":
+                    from album_covers import follow_up
+                    follow_up(self, con, job)
 
     def finish_cancelled_job(self, job_id: int):
         with self.db() as con:

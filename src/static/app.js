@@ -388,6 +388,7 @@ function changeUser() {
   window.GraphUI?.reset();
   requestGate.reset();
   state.user = $("user").value;
+  window.AlbumUI?.watch?.(state.user);
   accountFlow.send(state.user ? "select" : "choose");
   for (const request of Object.values(activity)) request.reset();
   $("ingestForm").querySelectorAll("textarea, input, button").forEach(element => {

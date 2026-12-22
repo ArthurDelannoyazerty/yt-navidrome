@@ -36,7 +36,7 @@
 <nav class="tabs" aria-label="Application sections">
   <a class="tab active" data-tab="music" href="/">Music</a>
   <a class="tab" data-tab="approval" href="/">Approval</a>
-  <a class="tab" data-tab="album" href="/">Album</a>
+  <a class="tab" data-tab="album" href="/">Album<span id="albumJobCount" hidden></span></a>
   <a class="tab" data-tab="sources" href="/">Sources</a>
   <a class="tab" data-tab="catalogue" href="/">Catalogue</a>
   <a class="tab" data-tab="graph" href="/">Graph</a>
@@ -446,11 +446,22 @@
     <h2 class="sr-only">Album families</h2>
     <div class="row album-actions"><button id="albumRefresh" type="button" class="secondary">Refresh families</button></div>
     <div class="album-cluster-toolbar">
-      <label class="check"><input type="checkbox" id="albumIncludeAssigned"> Preselect already-assigned recordings (manual selection is always possible)</label>
+      <label class="control-field">Show
+        <select id="albumView">
+          <option value="albums">Albums · 3+ open tracks</option>
+          <option value="pairs">Small albums · 2 open tracks</option>
+          <option value="singles">Singles · one row per song</option>
+          <option value="pending">All open families</option>
+          <option value="all">All families including assigned</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="albumIncludeAssigned"> Include and preselect assigned songs</label>
+      <button id="albumSinglesReview" type="button" class="secondary" hidden>Review singles</button>
       <label class="control-field album-cluster-search">Filter music
         <input type="search" id="albumClusterSearch" placeholder="Song title or URL" maxlength="2048"></label>
     </div>
     <p class="hint" id="albumClusterStatus" role="status" aria-live="polite">Loading MusicBrainz release-group families…</p>
+    <div class="album-jobs" id="albumJobs" aria-live="polite"></div>
     <div class="album-cluster-grid" aria-label="Album family workspace">
       <section class="album-cluster-column album-cluster-sidebar" aria-labelledby="albumClustersHeading">
         <div class="album-column-heading"><h3 id="albumClustersHeading">Families</h3>
@@ -473,6 +484,16 @@
         <div class="album-edition-footer">
           <p id="albumSelectedTitle" class="hint">Choose an edition to inspect the differences.</p>
           <button id="albumEditionUse" type="button" disabled>Validate Album</button>
+          <label class="album-cover-policy">Artwork
+            <select id="albumArtwork">
+              <option value="auto">Replace automatic covers</option>
+              <option value="missing">Fill missing covers only</option>
+              <option value="keep">Keep existing artwork</option>
+            </select>
+          </label>
+          <small class="hint">Pinned covers are always kept. No edition cover? Your artwork stays.</small>
+          <button type="button" class="secondary" id="albumReapply" hidden>Reapply to this edition’s assigned songs</button>
+          <button type="button" class="secondary" id="albumLibraryArtwork" hidden>Review artwork for all assigned albums</button>
           <details id="albumMoreEditions">
             <summary>Find another album edition</summary>
             <form id="albumReleaseSearchForm">
@@ -764,16 +785,18 @@
             <li><strong>Find the family.</strong> Search a song or choose a release group. Its editions appear together; a recording can be present in more than one family.</li>
             <li><strong>Choose the edition.</strong> Compare its official track order and the local recordings. The catalogue caches sibling editions and tracklists in the background; wait for the complete tracklist before validating.</li>
             <li><strong>Select the local songs.</strong> Use individual checkboxes or <strong>Select all</strong> to include eligible local copies matched to official positions. This skips album-locked recordings and tracks with no available local candidate. To place an otherwise unmatched local song, explicitly choose its official track position.</li>
-            <li><strong>Review and apply.</strong> Choose <strong>Validate Album</strong>, inspect the proposed album and any old/new recording-ID changes, and confirm. Work is queued; follow results in Activity, and use Album history to undo an eligible completed change.</li>
+            <li><strong>Review and apply.</strong> Choose <strong>Validate Album</strong>, inspect the proposed album and any old/new recording-ID changes, and confirm. The progress bar under the album and the Album tab show background work. Use Album history to undo an eligible completed change.</li>
           </ol>
           <p><strong>Reading the colors:</strong> Green indicates an exact-MBID local song; orange indicates a local song assigned to a different album; candidate means a possible same-title/duration local song with a <em>different</em> recording ID; red means no exact local recording and no identified local candidate; gray is locked; purple or blue indicates a local family song outside this edition (assigned elsewhere or unassigned). A red official song cannot be selected without a local copy. The <strong>Green tracks only</strong> switch changes display, not the current selection.</p>
           <p><strong>Important for different IDs:</strong> A possible match is not automatically considered the same recording. Checking it explicitly maps your local music to that edition position; applying can change its MusicBrainz recording ID and album tags. Listen and compare the source, duration, track number and version before accepting. <strong>Select all</strong> does not make an uncertain match trustworthy. One official position cannot receive two local recordings, and duplicate owned recording IDs are blocked.</p>
-          <p><strong>Already assigned songs:</strong> All downloaded family recordings stay visible. The checkbox for including assigned music changes <em>automatic preselection</em>; already-assigned songs can still be selected manually. A correct assigned song may need no update. Album locks prevent reassignment until you unlock them.</p>
-          <p><strong>What changes:</strong> Confirmed album actions update the release metadata, and can update an explicitly chosen recording ID. Existing song title, artist, source/origin links, audio path and playlist membership are preserved. The original file tags and recording identity are backed up. Undo is available only while the required backup and file state remain valid; review the result before making subsequent metadata changes.</p>
+          <p><strong>Open songs</strong> appear under Albums for three or more open songs, Small albums for pairs, and Singles for isolated recordings. Singles lists each recording once and offers a batch preview for clear matches on the current page. Choose All open families to see every candidate group. Finished songs leave all open views automatically.</p>
+          <p><strong>Already assigned songs</strong> are available in All families including assigned. Use the checkbox to preselect them or choose individual songs. Reapply updates only songs already on the selected edition. Album locks prevent reassignment until you unlock them.</p>
+          <p><strong>Artwork</strong> defaults to the exact edition cover. You can fill missing covers only or keep existing artwork. A manual pin always wins. If the edition has no usable cover, the existing image stays. All families also offers a separate library-wide artwork review which ignores the current filter. Artwork-only changes have no separate album undo and can invalidate an older undo.</p>
+          <p><strong>What changes:</strong> Confirmed album actions update the release metadata, and can update an explicitly chosen recording ID. The preview shows verified English names for eligible non-Latin titles. Native spellings are saved alongside them. Artist, source links, audio path and playlist membership are preserved. The original file tags and recording identity are backed up. Undo is available only while the required backup and file state remain valid; review the result before making subsequent metadata changes.</p>
           <details class="help-detail"><summary>Missing songs, ambiguous matches, and recovery</summary>
             <p>If an official track has no local copy (for example, one missing song out of an 11-track album), leave that track unselected. A recording with a different MBID may instead appear as a selectable candidate, but you must verify it yourself. A song appearing in another edition does not prove that its recording ID belongs to the selected edition.</p>
             <p><strong>No Album Found</strong> is a reversible review marker for an individual local song, not an audio tag. If a release is missing from MusicBrainz cache, allow indexing or search for another edition. If Validate Album reports an incompatible, duplicate, busy, locked or stale track, resolve that condition and review the preview again; no change is made for blocked items.</p>
-            <p>For a single song, Music also provides <strong>Album assignment &amp; lock</strong>. You can explicitly lock an album or review a different edition there. Album changes do not edit cover art; the separate Artwork editor handles it.</p>
+            <p>For a single song, Music also provides <strong>Album assignment &amp; lock</strong>. You can explicitly lock an album or review a different edition there. Use the Artwork editor to pin a custom cover.</p>
           </details>
         </section>
         <section id="help-sources" class="help-topic" aria-labelledby="help-sources-title">
