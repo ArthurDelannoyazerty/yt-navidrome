@@ -15,7 +15,7 @@ import uuid
 from collections import defaultdict, OrderedDict
 
 from common import utcnow
-from localized_names import preferred_english_name
+from localized_names import album_title, has_non_latin_letters, preferred_english_name, preferred_recording_title
 from album_workspace import SCHEMA as REVIEW_SCHEMA
 from library_query import MAX_LOCAL_QUERY, source_identity, track_where
 
@@ -29,21 +29,29 @@ CREATE TABLE IF NOT EXISTS album_track_locks (
 """
 MAX_CLUSTER_EDITIONS = 220
 
-# Family lists only need display metadata. Full MusicBrainz payloads can carry
-# hundreds of media tracks, relations and sibling releases; leave those in
-# SQLite until an exact edition is opened instead of decoding them for all
-# 3,000+ families on every cold workspace load.
-# Sparse search snippets are already cheap to decode; avoid running SQLite's
-# JSON extraction machinery for those small rows.
-DISPLAY_DATA_SQL = """CASE WHEN length(data)<=1024 THEN data ELSE json_object(
-    'title',json_extract(data,'$.title'),
-    'name',json_extract(data,'$.name'),
-    'aliases',json_extract(data,'$.aliases'),
-    'date',json_extract(data,'$.date'),
-    'country',json_extract(data,'$.country'),
-    'status',json_extract(data,'$.status'),
-    'release-group',json_object('id',json_extract(data,'$."release-group".id'))
-) END AS data"""
+
+def _display_rows(con, kind, chunk, missing):
+    """Reuse compact projections. Catalogue writes invalidate only changed entities."""
+    qs = ",".join("?" for _ in chunk)
+    found = set()
+    for row in con.execute(f"SELECT id,data FROM album_display WHERE kind=? AND id IN ({qs})",
+                           (kind,*chunk)):
+        found.add(row["id"])
+        yield row["id"], json.loads(row["data"])
+    rest = set(chunk) - found
+    if not rest:
+        return
+    qs = ",".join("?" for _ in rest)
+    for row in con.execute(f"SELECT id,data FROM entities WHERE kind=? AND id IN ({qs})",
+                           (kind,*rest)):
+        raw = json.loads(row["data"])
+        compact = {key: raw[key] for key in ("title", "name", "aliases", "date", "country",
+                   "status", "primary-type", "secondary-types", "text-representation") if key in raw}
+        group = raw.get("release-group") or {}
+        if group:
+            compact["release-group"] = {key: group[key] for key in ("id", "title", "aliases") if key in group}
+        missing.append((kind, row["id"], json.dumps(compact, ensure_ascii=False)))
+        yield row["id"], compact
 
 
 def _chunks(items, size=350):
@@ -74,15 +82,36 @@ class AlbumClusters:
         self._snapshots = OrderedDict()
         self._snapshot_lock = threading.Lock()
         self._last_prefetch = {}
+        self._build_locks = defaultdict(threading.Lock)
+        self._generation = defaultdict(int)
+
+    def invalidate(self, user_id):
+        with self._snapshot_lock:
+            self._generation[user_id] += 1
+            for key in list(self._snapshots):
+                if key[0] == user_id:
+                    del self._snapshots[key]
+
+    def warm(self):
+        for row in self.store.rows("""SELECT user_id FROM tracks WHERE current_asset_id IS NOT NULL
+                                     GROUP BY user_id ORDER BY count(*) DESC LIMIT 2"""):
+            self._snapshot(row["user_id"], False, use_cache=True, pending=True)
 
     def _snapshot(self, user_id, include_assigned, *, use_cache=False, force_refresh=False,
-                  timing=None):
+                  timing=None, pending=False):
         self.store.require_user(user_id)
-        key = (user_id, bool(include_assigned))
+        with self._build_locks[user_id]:
+            if force_refresh:
+                self.invalidate(user_id)
+            return self._build(user_id, include_assigned, use_cache, force_refresh, timing, pending)
+
+    def _build(self, user_id, include_assigned, use_cache, force_refresh, timing, pending):
+        key = (user_id, bool(include_assigned), pending)
+        generation = self._generation[user_id]
         if use_cache and not force_refresh:
             with self._snapshot_lock:
                 saved = self._snapshots.get(key)
-                if saved and time.monotonic() - saved[0] < 8.0:
+                if saved and time.monotonic() - saved[0] < 90.0:
                     self._snapshots.move_to_end(key)
                     if timing is not None:
                         timing.update(snapshot_cache_hit=True, local_db=0.0,
@@ -90,18 +119,27 @@ class AlbumClusters:
                     return saved[1]
         started = time.perf_counter()
         tracks = self._local_tracks(user_id, include_assigned)
+        if pending:
+            tracks = [r for r in tracks if not r["release_id"] and not r["album_locked"]
+                      and not (r["mbid"] and r["reviewed_recording_id"] == r["mbid"])]
         local_ms = (time.perf_counter() - started) * 1000
         started = time.perf_counter()
         catalogue_data = self._catalogue_data(tracks) if tracks else None
         catalogue_ms = (time.perf_counter() - started) * 1000
         started = time.perf_counter()
         snapshot = self._group(tracks, catalogue_data) if tracks else None
+        if snapshot:
+            snapshot["releases"] = {rid for ids in snapshot["family_editions"].values() for rid in ids}
+            if pending:
+                self._pending_views(snapshot, catalogue_data[7])
         grouping_ms = (time.perf_counter() - started) * 1000
         if timing is not None:
             timing.update(snapshot_cache_hit=False, local_db=local_ms,
                           catalogue_db=catalogue_ms, grouping=grouping_ms)
         if use_cache:
             with self._snapshot_lock:
+                if generation != self._generation[user_id]:
+                    return snapshot
                 self._snapshots[key] = (time.monotonic(), snapshot)
                 self._snapshots.move_to_end(key)
                 while len(self._snapshots) > 4:
@@ -151,9 +189,7 @@ class AlbumClusters:
                     "DELETE FROM album_track_locks WHERE user_id=? AND track_id=?",
                     (user_id, track_id),
                 )
-        with self._snapshot_lock:
-            self._snapshots.pop((user_id, False), None)
-            self._snapshots.pop((user_id, True), None)
+        self.invalidate(user_id)
         return {"track_id": track_id, "locked": bool(locked)}
 
     def _local_tracks(self, user_id, include_assigned):
@@ -187,7 +223,9 @@ class AlbumClusters:
         release_data, recording_data, groups = {}, {}, {}
         group_data, group_releases = {}, defaultdict(set)
         fetched, track_counts = set(), {}
+        missing = []
         with self.catalogue.db() as con:
+            version = con.execute("PRAGMA data_version").fetchone()[0]
             for chunk in _chunks(rec_ids):
                 qs = ",".join("?" for _ in chunk)
                 for row in con.execute(
@@ -202,19 +240,12 @@ class AlbumClusters:
                         AND relation='appears-on' AND source_id IN ({qs})""", chunk,
                 ):
                     release_rec[row["target_id"]].add(row["source_id"])
-                for row in con.execute(
-                    f"""SELECT id,{DISPLAY_DATA_SQL} FROM entities WHERE kind='recording'
-                        AND id IN ({qs})""", chunk,
-                ):
-                    recording_data[row["id"]] = json.loads(row["data"])
+                recording_data.update(_display_rows(con, "recording", chunk, missing))
 
             def load_releases(ids):
                 for chunk in _chunks(sorted(ids)):
                     qs = ",".join("?" for _ in chunk)
-                    for row in con.execute(
-                        f"SELECT id,{DISPLAY_DATA_SQL} FROM entities WHERE kind='release' AND id IN ({qs})", chunk
-                    ):
-                        release_data[row["id"]] = json.loads(row["data"])
+                    release_data.update(_display_rows(con, "release", chunk, missing))
                     for row in con.execute(
                         f"""SELECT source_id,target_id FROM links
                             WHERE source_kind='release' AND target_kind='release-group'
@@ -242,11 +273,7 @@ class AlbumClusters:
             # catalogue. A background release-group browse discovers more.
             for chunk in _chunks(sorted(family_ids)):
                 qs = ",".join("?" for _ in chunk)
-                for row in con.execute(
-                    f"""SELECT id,{DISPLAY_DATA_SQL} FROM entities WHERE kind='release-group'
-                        AND id IN ({qs})""", chunk,
-                ):
-                    group_data[row["id"]] = json.loads(row["data"])
+                group_data.update(_display_rows(con, "release-group", chunk, missing))
                 for row in con.execute(
                     f"""SELECT source_id,target_id FROM links WHERE
                         source_kind='release' AND target_kind='release-group'
@@ -259,13 +286,19 @@ class AlbumClusters:
             for rid in direct_releases | sibling_ids:
                 if groups.get(rid):
                     group_releases[groups[rid]].add(rid)
+            # A single transaction ensures a cache miss cannot race a newer
+            # catalogue update. Do not retain full JSON in the index.
+            if missing:
+                con.execute("BEGIN IMMEDIATE")
+                if con.execute("PRAGMA data_version").fetchone()[0] == version:
+                    con.executemany("INSERT OR IGNORE INTO album_display VALUES (?,?,?)", missing)
         return (release_rec, verified_rec, release_data, recording_data,
                 groups, fetched, track_counts, group_data, group_releases)
 
     @staticmethod
-    def _album(rid, ids, data, group, complete, track_count, track_map):
+    def _album(rid, ids, data, group, complete, track_count, track_map, family=None):
         original = _canonical_name(data) or "Unknown album"
-        english = preferred_english_name(data) if data else original
+        english = album_title(data, family or data.get("release-group")) if data else original
         matched = sorted({track_id for rec in ids for track_id in track_map.get(rec, ())})
         return {
             "id": rid, "name": english or original,
@@ -339,7 +372,7 @@ class AlbumClusters:
                 album = self._album(
                     rid, verified_rec.get(rid, set()) if rid in fetched else rec_ids,
                     release_data.get(rid) or {}, groups.get(rid),
-                    rid in fetched, track_counts.get(rid, 0), rec_map,
+                    rid in fetched, track_counts.get(rid, 0), rec_map, group_data.get(family),
                 )
                 album["linked_track_count"] = len({
                     tid for rec in rec_ids for tid in rec_map.get(rec, ())
@@ -352,7 +385,7 @@ class AlbumClusters:
             ))
             best = next((album for album in editions if album["matched_count"]), None)
             group_name = _canonical_name(group_data.get(family))
-            title = (preferred_english_name(group_data[family]) or group_name
+            title = (album_title(group_data[family]) or group_name
                      if family in group_data else None)
             title = title or (best["name"] if best else (
                 members[0]["display_title"] if len(members) == 1 else
@@ -380,7 +413,57 @@ class AlbumClusters:
                 "group_releases": group_releases,
                 "families": set(group_releases) & set(family_members)}
 
-    def list(self, user_id, *, include_assigned=False, query="", focus_id=None,
+    @staticmethod
+    def _pending_views(snapshot, group_data):
+        """Keep isolated songs once, even when they occur on many compilations."""
+        details = snapshot["details"]
+        groups = snapshot["summaries"]
+        groups.sort(key=lambda r: (-r["best_match"], -r["track_count"], r["title"].casefold(), r["id"]))
+        larger = {tid for row in groups if row["track_count"] > 1 for tid in details[row["id"]][2]}
+        candidates = defaultdict(dict)
+        for row in groups:
+            if row["track_count"] != 1:
+                continue
+            members, editions, _ = details[row["id"]]
+            tid = members[0]["id"]
+            if tid in larger:
+                continue
+            choices = candidates[tid]
+            meta = group_data.get(row["id"], {})
+            types = meta.get("secondary-types") or []
+            compilation = "Compilation" in types
+            primary = meta.get("primary-type")
+            for album in editions:
+                if album["complete"] and not album["matched_count"]:
+                    continue
+                choices[album["id"]] = dict(album, compilation=compilation,
+                    original=primary == "Single" or "Soundtrack" in types,
+                    single=primary == "Single")
+        singles = []
+        for tid, choices in candidates.items():
+            track = snapshot["by_id"][tid]
+            albums = sorted(choices.values(), key=lambda a: (
+                not a["matched_count"], a["status"] != "Official", a["compilation"],
+                not a["original"], a["date"] or "9999", a["id"]))
+            for index, album in enumerate(albums):
+                album["rank"] = index
+            best = albums[0] if albums else None
+            suggest = (len(albums) == 1 and best["matched_count"] == 1 and best["status"] == "Official"
+                       and best["single"] and not best["compilation"] and track["operation_state"] == "IDLE")
+            singles.append({"id": tid, "title": track["display_title"],
+                            "original_title": track["original_title"], "english_title": track["english_title"],
+                            "track_count": 1, "candidate_count": len(albums), "locked": 0,
+                            "top_album": best["name"] if best else None,
+                            "suggestion": best["id"] if suggest else None})
+            details[tid] = ([track], albums, {tid})
+            snapshot["family_editions"][tid] = set(choices)
+        singles.sort(key=lambda r: (not r["suggestion"], not r["candidate_count"],
+                                    r["title"].casefold(), r["id"]))
+        snapshot["views"] = {"albums": [r for r in groups if r["track_count"] >= 3],
+                             "pairs": [r for r in groups if r["track_count"] == 2],
+                             "singles": singles, "pending": groups}
+
+    def list(self, user_id, *, view="all", include_assigned=False, query="", focus_id=None,
              background_tasks=None, use_cache=False, force_refresh=False,
              detail_only=False, lean=False, offset=None, limit=None, timing=None):
         # Internal callers may still request the complete list. The HTTP API
@@ -391,7 +474,7 @@ class AlbumClusters:
             offset = max(0, int(offset))
         snapshot = self._snapshot(
             user_id, include_assigned, use_cache=use_cache,
-            force_refresh=force_refresh, timing=timing,
+            force_refresh=force_refresh, timing=timing, pending=view != "all",
         )
         if snapshot is None:
             if timing is not None:
@@ -402,6 +485,9 @@ class AlbumClusters:
         started = time.perf_counter()
         tracks, by_id, groups = (snapshot[key] for key in ("tracks", "by_id", "groups"))
         summaries, details = snapshot["summaries"], snapshot["details"]
+        views = snapshot.get("views", {})
+        if view != "all":
+            summaries = views[view]
         family_editions = snapshot["family_editions"]
         fetched, group_releases, families = (snapshot[key] for key in
                                              ("fetched", "group_releases", "families"))
@@ -462,7 +548,7 @@ class AlbumClusters:
         if timing is not None:
             timing["page"] = (time.perf_counter() - started) * 1000
         prefetch_started = time.perf_counter()
-        all_releases = {rid for ids in family_editions.values() for rid in ids}
+        all_releases = snapshot["releases"]
         focused_releases = family_editions.get(focus_id, set())
         if background_tasks is None:
             # Preserve synchronous semantics for internal callers and tests.
@@ -475,10 +561,10 @@ class AlbumClusters:
             # *inside every GET*, delaying the first byte and each family click.
             # Queue only the focused family first; refresh the whole catalogue
             # at most once per minute, after the response has been sent.
-            if focused_releases:
+            if focused_releases - fetched:
                 background_tasks.add_task(
                     self.catalogue.prefetch_album_tracklists,
-                    focused_releases, focused_ids=focused_releases)
+                    focused_releases - fetched, focused_ids=focused_releases)
             if focus_id in families:
                 background_tasks.add_task(
                     self.catalogue.prefetch_album_families,
@@ -519,7 +605,11 @@ class AlbumClusters:
                   [{key: row[key] for key in
                     ("id", "title", "track_count", "candidate_count", "locked")}
                    for row in page] if lean else [dict(row) for row in page])
+        if view == "singles" and lean:
+            for item, row in zip(output, page):
+                item.update(suggestion=row["suggestion"], top_album=row["top_album"])
         return {"clusters": output, "total_clusters": len(summaries),
+                "counts": {name: len(rows) for name, rows in views.items()},
                 "total_tracks": len(tracks), "detail": detail,
                 "offset": offset, "limit": limit,
                 "has_more": bool(limit and offset + len(page) < len(summaries))}
@@ -577,12 +667,12 @@ class AlbumClusters:
         return {"total":len(items),"offset":offset,"limit":limit,
                 "items":items[offset:offset+limit]}
 
-    def edition(self, user_id, anchor_id, release_id, *, include_assigned=False,
+    def edition(self, user_id, anchor_id, release_id, *, view="all", include_assigned=False,
                 background_tasks=None):
         # Accept family-ID anchors and legacy track-ID anchors, but only within
         # the requesting user's own album family.
         result = self.list(
-            user_id, include_assigned=include_assigned, focus_id=anchor_id,
+            user_id, view=view, include_assigned=include_assigned, focus_id=anchor_id,
             use_cache=background_tasks is not None, background_tasks=background_tasks,
             detail_only=True,
         )
@@ -614,6 +704,15 @@ class AlbumClusters:
                 (rid,),
             ).fetchall() if fetched else []
             rec_ids = {r["recording_id"] for r in release_rows}
+            translated = {}
+            for row in release_rows:
+                recording_id = row["recording_id"]
+                if recording_id not in track_map or not row["recording_data"]:
+                    continue
+                recording = json.loads(row["recording_data"])
+                if has_non_latin_letters(recording.get("title")):
+                    translated[recording_id] = preferred_recording_title(
+                        con, recording_id, recording, assigned_release_id=rid)["title"]
             # Position/duration evidence from sibling editions is only used
             # for read-only suggestions, never exact membership or validation.
             known = {t["current_release_id"] for t in detail["tracks"] if t["current_release_id"]}
@@ -626,13 +725,18 @@ class AlbumClusters:
                         WHERE release_id IN ({qs})""", chunk
                 ):
                     positions[row["recording_id"]].append(row)
+            data = json.loads(entity["data"]) if entity else {}
+            family = (data.get("release-group") or {}).get("id")
+            group = con.execute("SELECT data FROM entities WHERE kind='release-group' AND id=?", (family,)).fetchone()
         if not fetched:
             self.catalogue.prefetch_album_tracklists([rid], focused_ids=[rid])
         if not entity:
             raise ValueError("Release is not cached yet; its tracklist is queued automatically.")
-        data = json.loads(entity["data"])
-        edition = self._album(rid, rec_ids, data, (data.get("release-group") or {}).get("id"),
-                              fetched, len(release_rows), track_map)
+        family_data = json.loads(group[0]) if group else {}
+        edition = self._album(rid, rec_ids, data, family, fetched, len(release_rows), track_map, family_data)
+        if background_tasks and has_non_latin_letters(edition["name"]):
+            background_tasks.add_task(self.catalogue.prefetch_album_names,
+                rid if "aliases" not in data else None, family if "aliases" not in family_data else None)
         all_local = defaultdict(list)
         if rec_ids:
             with self.store.db() as user_db:
@@ -663,7 +767,9 @@ class AlbumClusters:
         for row in release_rows:
             recording = json.loads(row["recording_data"]) if row["recording_data"] else {}
             original = row["title"] or _canonical_name(recording) or "Unknown track"
-            english = preferred_english_name(recording) if recording else original
+            english = translated.get(row["recording_id"]) or original
+            if recording and has_non_latin_letters(original) and english == original:
+                english = preferred_english_name(recording) or original
             official_names = {
                 _title_key(name) for name in (original, english, _canonical_name(recording))
                 if _title_key(name)

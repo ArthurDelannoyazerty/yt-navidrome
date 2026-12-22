@@ -18,10 +18,160 @@ window.AlbumUI = (() => {
   const ui={user:null,serial:0,clusters:[],detail:null,focus:null,work:new Map(),
     preview:null,searchTimer:null,pollTimer:null,familyTimer:null,preferences:[],sources:[],fetching:false,
     offset:0,totalClusters:0,hasMore:false,navScope:null};
+  const view=()=>$("albumView").value||"albums";
+  const policy=()=>$("albumArtwork").value||"auto";
+  const policyLabel=()=>({auto:"Replace automatic covers",missing:"Fill missing covers only",keep:"Keep existing artwork"})[policy()];
+  const cache=new Map(),bars=new Map();
+  let stream=null,streamUser=null,groups=[],pending=new Set(),refreshNeeded=false;
+  // A bounded read-through cache also shares in-flight preloads. Without a
+  // live invalidation channel, fetch fresh state instead.
+  function read(url){
+    if(!stream)return api(url);
+    const cached=cache.get(url);
+    if(cached&&cached.until>Date.now())return cached.request;
+    const entry={until:Date.now()+45000,request:api(url)};
+    cache.set(url,entry);
+    const forget=()=>{if(cache.get(url)===entry)cache.delete(url);};
+    entry.request.then(value=>{
+      if(value.complete===false||value.detail?.cache_progress?.discovering_editions)forget();
+    },forget);
+    if(cache.size>48)cache.delete(cache.keys().next().value);
+    return entry.request;
+  }
+  function editionUrl(id){
+    return "/api/albums/cluster-edition?"+new URLSearchParams({
+      user_id:ui.user,view:view(),anchor_id:ui.focus,release_id:id,
+      include_assigned:String($("albumIncludeAssigned").checked)});
+  }
+  function preload(){
+    if(!stream||!ui.detail||!window.requestIdleCallback)return;
+    const serial=ui.serial,focus=ui.focus;
+    window.requestIdleCallback(()=>{
+      if(!active(ui.user,serial)||ui.focus!==focus||!ui.detail)return;
+      const best=releases().find(r=>r.complete);
+      if(best&&!clusterWork().selected)read(editionUrl(best.id)).catch(()=>{});
+    });
+  }
+  // Reserve browser connections for navigation and the selected cover. The
+  // native lazy-load distance alone can span dozens of scrollable cards.
+  const visibleCovers=new Set();
+  let coverReads=0;
+  function loadVisibleCovers(){
+    for(const img of visibleCovers){
+      if(coverReads>=2)break;
+      visibleCovers.delete(img);
+      if(!img.isConnected)continue;
+      coverObserver.unobserve(img);
+      coverReads++;
+      const done=()=>{coverReads--;loadVisibleCovers();};
+      img.addEventListener("load",done,{once:true});
+      img.addEventListener("error",done,{once:true});
+      img.src=img.dataset.src;
+    }
+  }
+  const coverObserver=window.IntersectionObserver&&new window.IntersectionObserver(entries=>{
+    for(const entry of entries){
+      if(entry.isIntersecting)visibleCovers.add(entry.target);
+      else visibleCovers.delete(entry.target);
+    }
+    loadVisibleCovers();
+  },{root:$("albumReleaseList")});
+  function cover(album,selected=false){
+    const wrap=element("span","♫","album-edition-cover");
+    const img=element("img");
+    img.loading=selected||coverObserver?"eager":"lazy";
+    img.fetchPriority=selected?"high":"low";
+    img.alt=selected?"Cover of "+album.name:"";
+    img.decoding="async";
+    img.addEventListener("error",()=>{img.hidden=true;wrap.title="No edition cover available";});
+    const src="/api/albums/cover/"+encodeURIComponent(album.id);
+    wrap.append(img);
+    if(!selected&&coverObserver){
+      img.dataset.src=src;coverObserver.observe(img);
+    }else img.src=src;
+    return wrap;
+  }
+  function paintBar(bar,group){
+    bar.hidden=!group;
+    if(!group)return;
+    bar.max=group.total*2;
+    bar.value=Math.min(bar.max,group.tagged+group.done+group.failed);
+    bar.setAttribute("aria-label",group.title+" · "+group.done+" of "+group.total+" finished");
+  }
+  function paintJobs(){
+    const running=groups.filter(g=>g.pending.length);
+    const badge=$("albumJobCount"),tray=$("albumJobs");
+    badge.hidden=!running.length;
+    badge.textContent=running.length?" · "+running.reduce((n,g)=>n+g.done,0)+"/"+
+      running.reduce((n,g)=>n+g.total,0):"";
+    badge.title=running.map(g=>g.title).join(", ");
+    for(const [id,bar] of bars)paintBar(bar,running.find(g=>g.anchor===id));
+    tray.replaceChildren();
+    for(const g of groups){
+      if(!g.pending.length&&!g.failed&&!g.missing)continue;
+      const card=element("div",null,"album-job"),bar=element("progress",null,"album-job-bar");
+      paintBar(bar,g.pending.length?g:null);
+      const status=g.pending.length?(g.tagged===g.total?"Checking artwork":g.running?"Applying":"Queued"):"Finished";
+      card.append(element("strong",g.title),bar,element("small",status+" · "+g.done+"/"+g.total+
+        (g.tagged>g.done&&g.tagged<g.total?" · "+g.tagged+" tagged":"")+
+        (g.failed?" · "+g.failed+" failed":"")+(g.missing?" · "+g.missing+" covers unavailable":"")));
+      for(const error of g.errors||[]){
+        card.append(element("small",error.message,"error-text"));
+        if(error.change)card.append(button("Retry",async()=>{
+          await api("/api/catalogue/album-retry",{user_id:ui.user,change_id:error.change});
+        }));
+      }
+      tray.append(card);
+    }
+  }
+  function refreshAfterJobs(){
+    if(!refreshNeeded||!ui.user||ui.fetching||ui.preview||$("albumValidateDialog").open||state.tab!=="album")return;
+    refreshNeeded=false;
+    cache.clear();
+    const focus=ui.focus;
+    void loadClusters(focus).then(ok=>{
+      if(ok){saveRoute(true);void loadHistory();}
+    });
+  }
+  function watch(user){
+    if(!user||!window.EventSource||streamUser===user)return;
+    stream?.close();
+    streamUser=user;
+    const source=stream=new window.EventSource("/api/albums/events?user_id="+encodeURIComponent(user));
+    let initial=true;
+    source.onmessage=event=>{
+      if(stream!==source||state.user!==user)return;
+      const next=JSON.parse(event.data);
+      const tagged=next.some(g=>g.pending.length&&g.tagged===g.total&&
+        groups.some(old=>old.id===g.id&&old.tagged<g.total));
+      const completed=next.some(g=>!g.pending.length&&
+        (groups.find(old=>old.id===g.id)?.pending.length||(!initial&&!groups.some(old=>old.id===g.id)))) ||
+        groups.some(g=>g.pending.length&&!next.some(n=>n.id===g.id));
+      initial=false;
+      groups=next;
+      const previous=pending;
+      pending=new Set(groups.flatMap(g=>g.tracks||g.pending));
+      paintJobs();
+      if(completed||tagged){
+        cache.clear();
+        for(const work of ui.work.values()){
+          work.resolved.clear();
+          work.edition=null;
+          for(const [id,edition] of work.extra){
+            if(!edition.manualSearch)work.extra.delete(id);
+          }
+        }
+        refreshNeeded=true;
+        refreshAfterJobs();
+      }else if(state.tab==="album"&&ui.detail?.tracks.some(t=>previous.has(t.id)!==pending.has(t.id))){
+        renderMusic();renderSelected();
+      }
+    };
+  }
   const active=(user,serial)=>state.user===user && ui.user===user &&
     state.tab==="album" && ui.serial===serial;
   const currentRoute = (familyId=ui.focus,editionId=ui.focus?clusterWork().selected:null) => ({
-    user:ui.user||state.user,tab:"album",familyId,editionId,
+    user:ui.user||state.user,tab:"album",familyId,editionId,albumView:view(),
     q:$("albumClusterSearch").value.trim(),
     includeAssigned:$("albumIncludeAssigned").checked
   });
@@ -52,7 +202,7 @@ window.AlbumUI = (() => {
     if(!ui.detail)return [];
     const candidates=new Map((ui.detail.releases||[]).map(a=>[a.id,a]));
     for(const [id,album] of clusterWork().extra)candidates.set(id,album);
-    return [...candidates.values()].sort((a,b)=>b.matched_count-a.matched_count ||
+    return [...candidates.values()].sort((a,b)=>(a.rank??Infinity)-(b.rank??Infinity)||b.matched_count-a.matched_count ||
       b.linked_track_count-a.linked_track_count ||
       Number(a.status!=="Official")-Number(b.status!=="Official") ||
       String(a.name).localeCompare(String(b.name)));
@@ -65,11 +215,11 @@ window.AlbumUI = (() => {
   function remaining(){
     if(!ui.detail)return [];
     const work=clusterWork();
-    return ui.detail.tracks.filter(t=>!t.locked&&!t.not_found&&!work.resolved.has(t.id));
+    return ui.detail.tracks.filter(t=>!t.locked&&!t.not_found&&!pending.has(t.id)&&!work.resolved.has(t.id));
   }
   // The checkbox only controls initial selection. A deliberate click (or
   // Select all) may include an already-assigned local track without it.
-  const canChoose=track=>Boolean(track&&!track.locked&&!track.out_of_scope);
+  const canChoose=track=>Boolean(track&&!track.locked&&!track.out_of_scope&&!pending.has(track.id));
   const choiceKey=(edition,track)=>edition.id+":"+track.id;
   function selectedRecordingFor(track,edition){
     if(!canChoose(track)||clusterWork().resolved.has(track.id))return null;
@@ -170,7 +320,10 @@ window.AlbumUI = (() => {
   }
   function renderNavigation(){
     const list=$("albumClusterList");
-    list.replaceChildren();
+    list.replaceChildren();bars.clear();
+    const bulk=$("albumSinglesReview"),eligible=ui.clusters.filter(r=>r.suggestion&&!pending.has(r.id));
+    bulk.hidden=view()!=="singles";bulk.disabled=!eligible.length;
+    bulk.textContent="Review "+eligible.length+" clear singles on this page";
     const i=ui.clusters.findIndex(x=>x.id===ui.focus);
     $("albumClusterCount").textContent=ui.totalClusters+" groups";
     // The server returns only this page. Both JSON transfer and live DOM work
@@ -183,6 +336,11 @@ window.AlbumUI = (() => {
       row.append(element("span",String(ui.offset+index+1).padStart(2,"0"),"album-cluster-number"));
       const info=element("span",null,"album-cluster-choice-body");
       info.append(element("span",cluster.title,"album-cluster-name"));
+      const bar=element("progress",null,"album-job-bar");
+      bars.set(cluster.id,bar);
+      paintBar(bar,groups.find(g=>g.anchor===cluster.id&&g.pending.length));
+      info.append(bar);
+      if(cluster.top_album)info.append(element("small",(cluster.suggestion?"✓ ":"")+cluster.top_album));
       info.append(element("small",cluster.track_count+" tracks · "+cluster.candidate_count+" editions"+
         (cluster.locked?" · "+cluster.locked+" locked":"")));
       row.append(info);list.append(row);
@@ -197,11 +355,12 @@ window.AlbumUI = (() => {
   async function loadClusters(focus=ui.focus,{refresh=false,detailOnly=false,offset=null}={}){
     if(!ui.user)return;
     const user=ui.user,serial=++ui.serial;
-    const navScope=JSON.stringify([
+    if(refresh)cache.clear();
+    const navScope=JSON.stringify([view(),
       $("albumIncludeAssigned").checked,$("albumClusterSearch").value.trim()
     ]);
     const compact=detailOnly&&Boolean(ui.clusters.length)&&ui.navScope===navScope;
-    const query=new URLSearchParams({user_id:user,
+    const query=new URLSearchParams({user_id:user,view:view(),
       include_assigned:String($("albumIncludeAssigned").checked),
       q:$("albumClusterSearch").value.trim(),lean:"true",limit:String(CLUSTER_PAGE_SIZE)});
     if(focus)query.set("focus_id",focus);
@@ -213,7 +372,8 @@ window.AlbumUI = (() => {
     ui.fetching=true;renderPagination();
     notice(compact?"Loading album family…":"Loading album families…");
     try {
-      const response=await api("/api/albums/clusters?"+query);
+      const url="/api/albums/clusters?"+query;
+      const response=await (refresh?api(url):read(url));
       if(!active(user,serial))return;
       if(compact && response.detail && !ui.clusters.some(row=>row.id===response.detail.id)){
         return loadClusters(response.detail.id);
@@ -233,25 +393,33 @@ window.AlbumUI = (() => {
       clearTimeout(ui.pollTimer);ui.pollTimer=null;
       clearTimeout(ui.familyTimer);ui.familyTimer=null;
       if(!$("albumValidateDialog").open)$("albumValidateDialog").close?.();
-      notice(response.total_tracks+" recordings in "+response.total_clusters+
-        " release-group workspace(s). Assigned songs remain visible; manually selecting them is always possible.");
+      const counts=response.counts||{};
+      notice(view()==="all" ? response.total_tracks+" local recordings · assigned songs can be reselected." :
+        response.total_tracks+" open recordings · "+(counts.albums||0)+" albums · "+
+        (counts.pairs||0)+" pairs · "+(counts.singles||0)+" isolated songs");
+      $("albumClustersHeading").textContent=view()==="singles"?"Songs":"Families";
       const work=ui.detail&&clusterWork();
       if(work?.selected && !releases().some(a=>a.id===work.selected))work.selected=null;
       renderAll();
       if(work?.selected)void loadEdition(work.selected);
+      else preload();
       if(ui.detail?.cache_progress?.discovering_editions) scheduleFamilyRefresh();
       return true;
     } catch(error){if(active(user,serial))notice(error.message,true);}
-    finally{if(active(user,serial)){ui.fetching=false;renderPagination();}}
+    finally{if(active(user,serial)){ui.fetching=false;renderPagination();refreshAfterJobs();}}
   }
   async function selectCluster(id){
     if(!id||id===ui.focus)return;
     if(await loadClusters(id,{detailOnly:true}) && ui.focus===id)saveRoute();
   }
   function renderAlbums(){
+    coverObserver?.disconnect();visibleCovers.clear();
     const body=$("albumReleaseList");body.replaceChildren();
     const detail=ui.detail;
-    if(!detail){body.append(element("p","No matching clusters. Change the music-title filter.","hint"));return;}
+    if(!detail){
+      body.append(element("p","No matches in this view. Try pairs, singles or all families.","hint"));
+      $("albumClusterSummary").textContent="";renderSelected();return;
+    }
     const work=clusterWork(),albums=releases();
     $("albumClusterSummary").textContent=detail.tracks.length+" recordings · "+
       detail.total_releases+" linked editions";
@@ -261,9 +429,14 @@ window.AlbumUI = (() => {
     for(const release of albums){
       const card=button("",()=>selectEdition(release.id),
         "album-edition-choice"+(work.selected===release.id?" is-active":""));
+      card.dataset.releaseId=release.id;
       card.setAttribute("role","option");
       card.setAttribute("aria-selected",String(work.selected===release.id));
-      card.append(bilingual(release));
+      const heading=element("div",null,"album-edition-heading");
+      heading.append(cover(release),bilingual(release));card.append(heading);
+      card.addEventListener("pointerenter",()=>{
+        if(stream&&release.complete)read(editionUrl(release.id)).catch(()=>{});
+      });
       const meta=element("div",null,"album-edition-meta");
       const coverage=release.complete
         ? release.matched_count+"/"+detail.tracks.length+" exact MBID matches"
@@ -284,7 +457,13 @@ window.AlbumUI = (() => {
     work.selected=id;work.edition=null;
     saveRoute();
     clearTimeout(ui.pollTimer);ui.pollTimer=null;
-    renderAlbums();renderMusic();
+    for(const card of $("albumReleaseList").children){
+      if(!card.dataset.releaseId)continue;
+      const selected=card.dataset.releaseId===id;
+      card.classList.toggle("is-active",selected);
+      card.setAttribute("aria-selected",String(selected));
+    }
+    renderSelected();renderMusic();
     void loadEdition(id);
   }
   async function loadEdition(id){
@@ -293,13 +472,14 @@ window.AlbumUI = (() => {
     if(work.loadingId===id&&work.loadingSerial===serial)return;
     work.loadingId=id;work.loadingSerial=serial;
     try{
-      const query=new URLSearchParams({user_id:user,anchor_id:focus,release_id:id,
-        include_assigned:String($("albumIncludeAssigned").checked)});
-      const edition=await api("/api/albums/cluster-edition?"+query);
+      const edition=await read(editionUrl(id));
       if(!active(user,serial)||ui.focus!==focus||work.selected!==id)return;
+      const previous=releases().find(a=>a.id===id);
       work.edition=edition;
-      work.extra.set(id,{...(releases().find(a=>a.id===id)||{}),...edition});
-      renderAlbums();renderMusic();
+      work.extra.set(id,{...previous,...edition});
+      if(!previous?.complete||previous.name!==edition.name||previous.manualSearch)renderAlbums();
+      else renderSelected();
+      renderMusic();
       if(!edition.complete)scheduleEditionRefresh(id);
     }catch(error){
       if(active(user,serial)&&ui.focus===focus&&work.selected===id){
@@ -315,11 +495,12 @@ window.AlbumUI = (() => {
     const user=ui.user,serial=ui.serial,focus=ui.focus;
     ui.pollTimer=setTimeout(async()=>{
       if(!active(user,serial)||ui.focus!==focus||clusterWork().selected!==id)return;
+      if(ui.preview){scheduleEditionRefresh(id);return;}
       // The server enqueues missing tracklists automatically; this is a
       // lightweight cache-only refresh, not another MusicBrainz HTTP call.
       await loadEdition(id);
       if(active(user,serial)&&ui.focus===focus&&activeEdition()?.complete){
-        void loadClusters(focus,{detailOnly:true});
+        void loadClusters(focus,{refresh:true});
       }
     },5000);
   }
@@ -329,7 +510,10 @@ window.AlbumUI = (() => {
     ui.familyTimer=setTimeout(()=>{
       if(!active(user,serial)||ui.focus!==focus)return;
       if($("albumValidateDialog").open){scheduleFamilyRefresh();return;}
-      void loadClusters(focus,{detailOnly:true});
+      void loadClusters(focus,{detailOnly:true}).then(ok=>{
+        if(ok&&ui.focus===focus&&!ui.detail?.cache_progress?.discovering_editions)
+          void loadClusters(focus,{refresh:true});
+      });
     },12000);
   }
   function renderSelected(){
@@ -338,13 +522,17 @@ window.AlbumUI = (() => {
     $("albumSelectedTitle").replaceChildren();
     const control=$("albumEditionUse");
     control.textContent="Validate Album";
+    $("albumLibraryArtwork").hidden=view()!=="all";
+    $("albumLibraryArtwork").disabled=policy()==="keep";
+    $("albumReapply").hidden=!album||!activeEdition()?.complete||!ui.detail.tracks.some(t=>
+      t.current_release_id===album.id&&canChoose(t)&&activeEdition().matched_track_ids.includes(t.id));
     if(!album){
       control.disabled=true;
       $("albumSelectAll").disabled=true;
       $("albumSelectedTitle").textContent="Choose an album edition to inspect its complete tracklist.";
       return;
     }
-    $("albumSelectedTitle").append(element("span","Selected: ","hint"),bilingual(album));
+    $("albumSelectedTitle").append(cover(album,true),bilingual(album));
     const musicbrainzLink=element("a","MusicBrainz Album","album-musicbrainz-link");
     musicbrainzLink.href="https://musicbrainz.org/release/"+encodeURIComponent(album.id);
     musicbrainzLink.target="_blank";
@@ -381,6 +569,7 @@ window.AlbumUI = (() => {
         const kind=track.locked?"gray":track.current_release_id?"purple":"blue";
         if($("albumOnlyGreen").checked)continue;
         const card=element("article",null,"album-track-comparison album-music-"+kind);
+        if(pending.has(track.id))card.className+=" is-applying";
         const label=element("div",null,"album-track-decision");
         const check=element("input");check.type="checkbox";check.disabled=true;check.checked=false;
         check.setAttribute("aria-label","Not eligible until an edition is chosen");
@@ -389,7 +578,7 @@ window.AlbumUI = (() => {
         bodyText.append(element("small",track.locked?"Album locked":
           track.current_release_id?"Assigned to another release":"Local song without an album","hint"));
         label.append(check,bodyText);card.append(label);
-        if(kind==="blue"&&track.mbid&&!track.not_found)
+        if(kind==="blue"&&track.mbid&&!track.not_found&&canChoose(track))
           card.append(button("No Album Found",()=>markNotFound(track),"secondary album-not-found-action"));
         body.append(card);
       }
@@ -408,6 +597,7 @@ window.AlbumUI = (() => {
     const addCard=(nameData,track,kind,summary,available,selected,recordingKey,targetRecordingId=null)=>{
       if($("albumOnlyGreen").checked&&kind!=="green"){hidden++;return;}
       const card=element("article",null,"album-track-comparison album-music-"+kind);
+      if(pending.has(track?.id)){card.className+=" is-applying";summary="Applying album…";}
       const line=element("div",null,"album-track-decision");
       const check=element("input");
       check.type="checkbox";check.checked=Boolean(selected);check.disabled=!available;
@@ -451,11 +641,12 @@ window.AlbumUI = (() => {
         content.append(row);
       }
       line.append(check,content);card.append(line);
-      if(kind==="blue"&&track?.mbid&&track.in_scope!==false&&!track.not_found)
+      if(kind==="blue"&&track?.mbid&&track.in_scope!==false&&!track.not_found&&canChoose(track))
         card.append(button("No Album Found",()=>markNotFound(track),"secondary album-not-found-action"));
       if(track?.not_found)card.append(button("Search again",async()=>{
         const user=ui.user;
         await api("/api/albums/not-found/clear",{user_id:user,track_id:track.id});
+        cache.clear();
         if(ui.user===user){track.not_found=false;work.resolved.delete(track.id);renderMusic();}
       }));
       body.append(card);
@@ -487,6 +678,7 @@ window.AlbumUI = (() => {
         continue;
       }
       for(const track of local){
+        if(view()!=="all"&&track.out_of_scope&&track.current_release_id)continue;
         const kind=track.locked?"gray":
           track.current_release_id&&track.current_release_id!==edition.id?"orange":"green";
         const message=track.locked?"Album locked · cannot change":
@@ -535,43 +727,71 @@ window.AlbumUI = (() => {
         await api("/api/albums/plan-apply",{user_id:user,preview_token:preview.preview_token});
         if(!active(user,serial)||ui.focus!==focus)return;
         track.not_found=true;clusterWork().resolved.add(track.id);
-        renderMusic();notice("Marked one recording No Album Found. It stays available for later review.");
+        cache.clear();
+        if(view()!=="all")await loadClusters(focus);
+        else renderMusic();
+        notice("Marked one recording No Album Found. It stays available in All families.");
       }else notice("This recording cannot currently be marked No Album Found.",true);
     }catch(error){if(active(user,serial))notice(error.message,true);}
   }
   function renderAll(){
     renderNavigation();renderAlbums();renderMusic();renderPreference();
   }
-  async function validateEdition(){
-    const detail=ui.detail,edition=activeEdition();
+  async function reviewLibraryArtwork(){
+    const user=ui.user,serial=ui.serial,label=policyLabel();
+    const control=$("albumLibraryArtwork");
+    control.disabled=true;
+    try{
+      const data=await api("/api/albums/artwork-preview",{user_id:user,artwork_policy:policy()});
+      if(!active(user,serial))return;
+      if(!data.tracks){notice("No eligible assigned songs in this library.");return;}
+      if(!confirm(label+" for "+data.tracks+" songs on "+data.editions+" editions across "+user+
+        "? This includes albums outside the current filter. Pinned covers, locks and unavailable covers stay unchanged. "+
+        "Artwork-only changes have no album undo and can invalidate earlier undo snapshots."))return;
+      const result=await api("/api/albums/artwork-apply",{user_id:user,preview_token:data.preview_token});
+      if(active(user,serial))notice(result.queued+" artwork checks queued · "+result.skipped+" skipped.");
+    }catch(error){if(active(user,serial))notice(error.message,true);}
+    finally{control.disabled=policy()==="keep";}
+  }
+  async function validateEdition(mode="selected"){
+    const bulk=mode==="singles",reapply=mode==="reapply";
+    const detail=ui.detail,edition=bulk?{complete:true,name:"Singles on this page",tracks:[]}:activeEdition();
     if(!detail||!edition?.complete)return;
     const user=ui.user,serial=ui.serial,focus=ui.focus;
     const counts=selectedSummary();
+    if(bulk||reapply){
+      counts.selected=bulk?ui.clusters.filter(r=>r.suggestion&&!pending.has(r.id)):
+        detail.tracks.filter(t=>canChoose(t)&&t.current_release_id===edition.id&&edition.matched_track_ids.includes(t.id));
+      counts.moves=[];counts.hiddenOrange=0;counts.identityChanges=[];
+      counts.unchanged=reapply?counts.selected:[];
+      counts.newTracks=bulk?counts.selected:[];
+    }
     if(!counts.selected.length){notice("No eligible checked local recordings in this edition.");return;}
     const decisions=counts.selected.map(track=>({
-      track_id:track.id,action:"release",release_id:edition.id,
-      target_recording_id:track.target_recording_id
+      track_id:track.id,action:"release",release_id:bulk?track.suggestion:edition.id,
+      unassigned_only:view()!=="all",assigned_only:reapply,target_recording_id:track.target_recording_id
     }));
     try{
       $("albumEditionUse").disabled=true;
-      const preview=await api("/api/albums/plan-preview",{user_id:user,decisions});
-      if(!active(user,serial)||ui.focus!==focus||clusterWork().selected!==edition.id)return;
-      ui.preview={...preview,selectedIds:counts.selected.map(t=>t.id),edition_id:edition.id};
+      const label=policyLabel();
+      const preview=await api("/api/albums/plan-preview",{user_id:user,decisions,
+        artwork_policy:policy(),anchor:bulk?null:focus});
+      if(!active(user,serial)||ui.focus!==focus||(!bulk&&clusterWork().selected!==edition.id))return;
+      ui.preview={...preview,anchor:bulk?null:focus,title:edition.name};
       if(!preview.can_apply){
-        for(const row of preview.items)
-          if(row.status==="UNCHANGED")clusterWork().resolved.add(row.track_id);
         ui.preview=null;
         notice(counts.unchanged.length+" recordings already use this edition. "+
           "No audio changes were needed; incompatible or locked records remain unchanged.");
         renderMusic();return;
       }
-      const incompatible=preview.items.filter(t=>!["COMPATIBLE","UNCHANGED"].includes(t.status));
-      $("albumValidateTitle").textContent="Validate Album — "+edition.name;
+      const incompatible=preview.items.filter(t=>!["COMPATIBLE","ARTWORK_ONLY","UNCHANGED"].includes(t.status));
+      $("albumValidateTitle").textContent=(reapply?"Reapply album tags — ":"Validate Album — ")+edition.name;
       $("albumValidateSummary").textContent=
         counts.newTracks.length+" unassigned · "+counts.moves.length+" moved from other albums · "+
-        counts.unchanged.length+" already correct · "+
+        counts.unchanged.length+" already on this edition · "+
         counts.identityChanges.length+" recording ID changes · "+incompatible.length+" blocked"+
         (counts.hiddenOrange?" · "+counts.hiddenOrange+" orange moves currently hidden by the green-only filter":"")+".";
+      $("albumValidateSummary").textContent+=" Artwork · "+label+". Manual pins stay in place.";
       const impact=$("albumValidateImpact");impact.replaceChildren();
       for(const row of preview.impact||[]){
         impact.append(element("span",
@@ -583,6 +803,9 @@ window.AlbumUI = (() => {
       for(const row of preview.items){
         const entry=element("div",null,"album-validate-row");
         entry.append(element("strong",row.title||row.track_id));
+        if(row.release_tags?.english_title&&row.status==="COMPATIBLE")
+          entry.append(element("small","→ "+row.release_tags.english_title+" · original title retained"));
+        if(row.status==="ARTWORK_ONLY")entry.append(element("small","Cover check only · no album change"));
         entry.append(element("small",
           (row.old_release_id?"From "+row.old_release_id.slice(0,8)+"…":"Previously unassigned")+
           " → "+(row.target_album||edition.name)+" · "+row.status,"hint"));
@@ -599,8 +822,8 @@ window.AlbumUI = (() => {
       }
       details.append(list);
       $("albumValidateStatus").textContent=preview.can_apply+
-        " eligible updates. Song title and artist are preserved; selected different-MBID copies "+
-        "will adopt the chosen official recording ID. Undo restores prior audio tags and ID.";
+        " eligible updates. Only the title and recording ID changes shown above will be applied. "+
+        "Artwork-only checks do not create an album undo snapshot.";
       $("albumValidateConfirm").disabled=!preview.can_apply;
       $("albumValidateDialog").showModal();
     }catch(error){if(active(user,serial))notice(error.message,true);}
@@ -615,13 +838,19 @@ window.AlbumUI = (() => {
       const result=await api("/api/albums/plan-apply",{
         user_id:user,preview_token:preview.preview_token});
       if(!active(user,serial)||ui.focus!==focus)return;
-      for(const row of preview.items){
-        if(row.status==="COMPATIBLE"||row.status==="UNCHANGED")
-          clusterWork().resolved.add(row.track_id);
+      cache.clear();
+      if(result.queued&&result.group_id&&!groups.some(g=>g.id===result.group_id)){
+        const ids=preview.items.filter(t=>["COMPATIBLE","ARTWORK_ONLY"].includes(t.status)).map(t=>t.track_id);
+        groups.unshift({id:result.group_id,title:preview.title,anchor:preview.anchor,pending:ids,
+          done:0,tagged:0,total:result.queued,failed:0,covers:0});
+        ids.forEach(id=>pending.add(id));paintJobs();
       }
       ui.preview=null;
       $("albumValidateDialog").close();
-      notice(result.queued+" reversible album changes queued. Unmatched cluster music remains for another edition.");
+      const artOnly=preview.items.some(t=>t.status==="ARTWORK_ONLY");
+      notice(result.queued+(artOnly?" updates queued.":" reversible album changes queued.")+
+        (result.skipped?" "+result.skipped+" skipped.":""));
+      refreshAfterJobs();
       renderMusic();renderSelected();
       void loadHistory();
     }catch(error){
@@ -634,11 +863,11 @@ window.AlbumUI = (() => {
     if(!ui.detail||!input)return;
     const resultBox=$("albumReleaseSearchResults");resultBox.replaceChildren();
     const add=async rid=>{
-      const params=new URLSearchParams({user_id:user,anchor_id:ui.focus,release_id:rid,
+      const params=new URLSearchParams({user_id:user,view:view(),anchor_id:ui.focus,release_id:rid,
         include_assigned:String($("albumIncludeAssigned").checked)});
       const edition=await api("/api/albums/cluster-edition?"+params);
       if(!active(user,serial))return;
-      clusterWork().extra.set(rid,edition);
+      clusterWork().extra.set(rid,{...edition,manualSearch:true});
       selectEdition(rid);
     };
     const exact=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input);
@@ -679,7 +908,7 @@ window.AlbumUI = (() => {
         if(change.status==="DONE")row.append(button("Undo",async()=>{
           if(!confirm("Undo this individual album change using its saved backup?"))return;
           await api("/api/catalogue/album-undo",{user_id:user,change_id:change.id});
-          notice("Undo queued. Refresh history after the worker finishes.");await loadHistory();
+          notice("Undo queued. The list will update when it finishes.");await loadHistory();
         }));
         if(change.error && ["QUEUED","PREPARED","UNDO_PREPARED"].includes(change.status))
           row.append(button("Retry",async()=>{
@@ -698,10 +927,11 @@ window.AlbumUI = (() => {
     const selector=$("albumPreferredRelease"),selected=selector.value;
     selector.replaceChildren();
     const first=element("option","Select an edition");first.value="";selector.append(first);
-    const ids=new Set(releases().map(r=>r.id));
+    const names=new Map(releases().map(r=>[r.id,r.name]));
+    const ids=new Set(names.keys());
     if(pref?.release_id)ids.add(pref.release_id);
     for(const id of ids){
-      const opt=element("option",releases().find(x=>x.id===id)?.name||id);
+      const opt=element("option",names.get(id)||id);
       opt.value=id;selector.append(opt);
     }
     selector.value=pref?.release_id||([...ids].includes(selected)?selected:"");
@@ -734,26 +964,31 @@ window.AlbumUI = (() => {
       notice(clear?"Source preference cleared.":"Source preference saved.",false,"albumPreferenceStatus");
     }catch(error){if(active(user,serial))notice(error.message,true,"albumPreferenceStatus");}
   }
-  async function enter(routeState=null){
-    if(!state.user)return;
-    if(ui.user!==state.user){
-      reset();ui.user=state.user;
-      const user=ui.user,serial=ui.serial;
+  async function loadSources(user){
       try{
         const sources=await api("/api/catalogue/sources?user_id="+encodeURIComponent(user));
-        if(!active(user,serial))return;
+        if(ui.user!==user||state.user!==user)return;
         ui.sources=sources||[];
         const selector=$("albumPreferenceSource"),initial=element("option","Choose a source");
         initial.value="";selector.replaceChildren(initial);
         for(const source of ui.sources){
           const opt=element("option",source.title);opt.value=source.id;selector.append(opt);
         }
-      }catch(error){if(active(user,serial))notice(error.message,true);}
+      }catch(error){if(ui.user===user)notice(error.message,true,"albumPreferenceStatus");}
+  }
+  async function enter(routeState=null){
+    if(!state.user)return;
+    if(ui.user!==state.user){
+      if(streamUser!==state.user)reset();
+      ui.user=state.user;watch(ui.user);
+      void loadSources(ui.user);
     }
     if(routeState){
       $("albumIncludeAssigned").checked=Boolean(routeState.includeAssigned);
+      $("albumView").value=routeState.albumView||(routeState.includeAssigned||routeState.familyId?"all":"albums");
       $("albumClusterSearch").value=routeState.q||"";
     }
+    refreshNeeded=false;
     await loadClusters(routeState?.familyId||ui.focus);
     if(routeState && ui.detail){
       const work=clusterWork();
@@ -782,9 +1017,12 @@ window.AlbumUI = (() => {
   function leave(){
     ui.serial++;clearTimeout(ui.searchTimer);clearTimeout(ui.pollTimer);
     clearTimeout(ui.familyTimer);ui.familyTimer=null;
-    ui.pollTimer=null;$("albumValidateDialog").close?.();
+    ui.pollTimer=null;ui.preview=null;ui.fetching=false;$("albumValidateDialog").close?.();
   }
   function reset(){
+    stream?.close();stream=null;streamUser=null;groups=[];pending.clear();
+    bars.clear();cache.clear();refreshNeeded=false;paintJobs();
+    $("albumView").value="albums";$("albumArtwork").value="auto";
     ui.serial++;clearTimeout(ui.searchTimer);clearTimeout(ui.pollTimer);
     clearTimeout(ui.familyTimer);ui.familyTimer=null;
     ui.searchTimer=null;ui.pollTimer=null;
@@ -812,7 +1050,7 @@ window.AlbumUI = (() => {
       try{
         const data=await apiRequest("/api/albums/lock",
           {user_id:user,track_id:id,locked:!isLocked});
-        isLocked=data.locked;drawLock();
+        cache.clear();isLocked=data.locked;drawLock();
         await onChange?.();
       }catch(error){message.textContent=error.message;}
     });
@@ -831,21 +1069,29 @@ window.AlbumUI = (() => {
     const cached=element("button","Search cache","secondary");cached.type="submit";
     const online=button("Search MusicBrainz",()=>search(true));
     actions.append(cached,online);form.append(label,actions);
+    const art=element("select"),artLabel=element("label","Artwork","control-field");
+    for(const [key,name] of [["auto","Replace automatic covers"],["missing","Fill missing covers only"],["keep","Keep existing artwork"]]){
+      const option=element("option",name);option.value=key;art.append(option);
+    }
+    artLabel.append(art);form.append(artLabel);
     const results=element("div",null,"album-track-search-results");
     const preview=element("div",null,"album-track-change-preview");
     async function inspect(release_id){
       if(isLocked){message.textContent="Unlock the album before changing it.";return;}
       message.textContent="Checking exact recording membership and audio safety…";
       try{
-        const result=await apiRequest("/api/albums/plan-preview",{user_id:user,
+        const reviewedPolicy=art.value||"auto";
+        const result=await apiRequest("/api/albums/plan-preview",{user_id:user,artwork_policy:reviewedPolicy,
           decisions:[{track_id:id,action:"release",release_id}]});
         if(user!==state.user)return;
         preview.replaceChildren();
         const item=result.items?.[0];
         preview.append(element("p",(item?.target_album||release_id)+" · "+(item?.status||"Unknown"),"hint"));
-        if(item?.status==="COMPATIBLE"){
+        if(item?.release_tags?.english_title)preview.append(element("p","New title · "+item.release_tags.english_title));
+        if(item?.status==="COMPATIBLE"||item?.status==="ARTWORK_ONLY"){
           preview.append(button("Confirm this album change",async()=>{
-            if(!confirm("Queue a reversible album-only tag change for this recording?"))return;
+            if(art.value&&art.value!==reviewedPolicy){message.textContent="Check the edition again to preview your new artwork choice.";return;}
+            if(!confirm("Apply this edition and the selected artwork policy? Pinned covers stay in place."))return;
             try {
               const applied=await apiRequest("/api/albums/plan-apply",
                 {user_id:user,preview_token:result.preview_token});
@@ -905,12 +1151,18 @@ window.AlbumUI = (() => {
     void changePage((page-1)*CLUSTER_PAGE_SIZE);
   });
   $("albumRefresh").addEventListener("click",()=>loadClusters(ui.focus,{refresh:true}));
+  $("albumView").addEventListener("change",()=>{
+    if(view()!=="all")$("albumIncludeAssigned").checked=false;
+    ui.work.clear();ui.focus=null;ui.detail=null;
+    void loadClusters(null).then(loaded=>{if(loaded)saveRoute(true);});
+  });
   $("albumIncludeAssigned").addEventListener("change",()=>{
     const hasChoices=[...ui.work.values()].some(w=>w.unchecked.size||w.manual.size);
     if(hasChoices&&!confirm("Changing preselection will reset your manual song choices. Continue?")){
       $("albumIncludeAssigned").checked=!$("albumIncludeAssigned").checked;
       return;
     }
+    if($("albumIncludeAssigned").checked)$("albumView").value="all";
     ui.work.clear();ui.focus=null;ui.detail=null;
     void loadClusters(null).then(loaded=>{if(loaded)saveRoute(true);});
   });
@@ -925,6 +1177,11 @@ window.AlbumUI = (() => {
   });
   $("albumSelectAll").addEventListener("click",selectAll);
   $("albumEditionUse").addEventListener("click",()=>validateEdition());
+  $("albumSinglesReview").addEventListener("click",()=>validateEdition("singles"));
+  $("albumArtwork").addEventListener("change",renderSelected);
+  $("albumLibraryArtwork").addEventListener("click",reviewLibraryArtwork);
+  $("albumReapply").addEventListener("click",()=>validateEdition("reapply"));
+  $("albumValidateDialog").addEventListener("close",()=>{ui.preview=null;refreshAfterJobs();});
   $("albumValidateConfirm").addEventListener("click",()=>confirmEdition());
   $("albumValidateCancel").addEventListener("click",()=>{$("albumValidateDialog").close();ui.preview=null;});
   $("albumReleaseSearchForm").addEventListener("submit",event=>{event.preventDefault();void findMore(false);});
@@ -933,5 +1190,5 @@ window.AlbumUI = (() => {
   $("albumPreferenceSource").addEventListener("change",renderPreference);
   $("albumPreferenceSave").addEventListener("click",()=>savePreference(false));
   $("albumPreferenceClear").addEventListener("click",()=>savePreference(true));
-  return {enter,openRoute,leave,reset,mountTrack};
+  return {enter,openRoute,leave,reset,mountTrack,watch};
 })();

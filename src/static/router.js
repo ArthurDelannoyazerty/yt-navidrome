@@ -79,6 +79,7 @@
       if (rest.length) result.familyId = rest[0];
       if (rest.length === 3) result.editionId = rest[2];
       if (query.has("q")) result.q = stringParam(query, "q", 2048);
+      if (["albums","pairs","singles","pending","all"].includes(query.get("view"))) result.albumView = query.get("view");
       if (query.get("include_assigned") === "1") result.includeAssigned = true;
     } else if (tab === "sources") {
       if (rest.length > 1) return null;
@@ -143,6 +144,7 @@
       suffix = id(route.familyId);
       if (suffix && validSegment(route.editionId)) suffix += "/editions" + id(route.editionId);
       add("q", route.q, 2048);
+      if (route.albumView) query.set("view", route.albumView);
       if (route.includeAssigned) query.set("include_assigned", "1");
     } else if (route.tab === "sources") suffix = id(route.sourceId);
     else if (route.tab === "help") suffix = id(route.topic);

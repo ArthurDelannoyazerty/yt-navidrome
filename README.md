@@ -617,12 +617,19 @@ Catalogue has four URL-addressable sections: **Library / cache search**,
 **Cache status**, **Language**, and **Audio analysis**. Old Language bookmarks
 continue to work. Only the visible section loads/polls its workspace.
 
-Album candidate comparison uses confirmed recording IDs and locally cached
-release relationships. Release selection is distinct from recording approval;
-no compatibility score is treated as a probability of identity. After an
-explicit preview, approved release changes retag audio **at its existing
-stable path**, preserving the recording ID and encoded audio; each edit has an
-undo snapshot. Automatic album preferences require an explicit per-source opt-in.
+The **Album** tab starts with families containing at least three open tracks.
+Use **Small albums** for pairs and **Singles** to review isolated recordings
+once each. Preview and confirm assignments before the worker retags music
+at its existing stable path. The Album tab and family rows show live progress.
+Finished songs leave open views automatically. Choosing a different recording
+ID explicitly changes that ID. Album changes have individual undo snapshots.
+
+Artwork defaults to the selected edition’s cover. Choose **Fill missing covers
+only** or **Keep existing artwork** below Validate Album to change that policy.
+Manual pins survive all three policies. In **All families including assigned**,
+reapply one edition or review artwork for all assigned albums. Artwork-only
+changes have no separate undo and can invalidate older undo snapshots.
+Automatic album preferences require an explicit per-source opt-in.
 
 **One-time migration required before bulk album corrections to legacy files.**
 See [Catalogue, Graph, albums, and NixOS path migration](docs/catalogue-graph-albums.md).

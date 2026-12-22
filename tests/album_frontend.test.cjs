@@ -122,3 +122,51 @@ test("A slow album page from the previous library cannot replace the new library
   assert.equal(h.routes.length,routeCount,"A stale page must not change the new user's browser history");
   h.ui.leave();
 });
+
+test("Album review streams progress, reuses edition details and removes completed families",async()=>{
+  const h=harness(),{b}=h;
+  let stream;
+  b.context.window.EventSource=class{
+    constructor(url){stream=this;this.url=url;}
+    close(){this.closed=true;}
+    send(groups){this.onmessage({data:JSON.stringify(groups)});}
+  };
+  const page=response(0,1,{edition:true});
+  const track=page.detail.tracks[0],release=page.detail.releases[0];
+  const initial=await open(h,page);
+  assert.equal(new URL(initial.url,"http://localhost").searchParams.get("view"),"albums");
+  assert.match(stream.url,/events\?user_id=admin/);
+  stream.send([]);
+  await b.get("albumReleaseList").children[0].click();await tick();
+  b.requests.at(-1).resolve({...release,tracks:[{recording_id:track.mbid,title:"A song",medium:1,
+    position:1,local_copies:[],possible_local_matches:[]}],cluster_only:[]});
+  await tick();
+  const cover=descendants(b.get("albumSelectedTitle")).find(el=>el.tagName==="img");
+  assert.equal(cover.src,"/api/albums/cover/"+release.id);
+  const loaded=b.requests.length;
+  await b.get("albumReleaseList").children[0].click();await tick();
+  assert.equal(b.requests.length,loaded);
+  const review=b.get("albumEditionUse").click();
+  const request=b.requests.at(-1),plan=JSON.parse(request.options.body);
+  assert.equal(plan.artwork_policy,"auto");
+  assert.equal(plan.decisions[0].unassigned_only,true);
+  request.resolve({preview_token:"t",items:[{track_id:track.id,status:"COMPATIBLE"}],can_apply:1});
+  await review;
+  const confirmation=b.get("albumValidateConfirm").click();
+  b.requests.at(-1).resolve({group_id:"g",queued:1});await confirmation;
+  const group={id:"g",title:"An edition",anchor:page.detail.id,done:0,tagged:0,total:1,failed:0,
+    pending:[track.id],covers:0};
+  const before=b.requests.length;
+  stream.send([group]);
+  const bar=descendants(b.get("albumClusterList")).find(el=>el.tagName==="progress");
+  assert.equal(bar.hidden,false);
+  assert.match(b.get("albumJobCount").textContent,/0\/1/);
+  assert.equal(b.requests.length,before,"No progress polls");
+  stream.send([{...group,done:1,tagged:1,pending:[]}]);
+  assert.match(b.requests.at(-1).url,/albums\/clusters/);
+  b.requests.at(-1).resolve(response(0,0));await tick();
+  assert.equal(b.get("albumClusterList").children.length,0);
+  assert.equal(b.get("albumJobCount").hidden,true);
+  h.ui.reset();
+  assert.equal(stream.closed,true);
+});

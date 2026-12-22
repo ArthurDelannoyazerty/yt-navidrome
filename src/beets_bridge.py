@@ -783,6 +783,8 @@ class Bridge:
 def main(request):
     mode = request["mode"]
     user = request.get("user") or request.get("track", {}).get("user_id")
+    if mode == "album_refresh":
+        return Bridge(user, local_only=True).refresh_album_item(request["track"], request["path"])
     if mode == "artwork_refresh":
         # Only read the changed file's standard tags and update the existing
         # Beets item. Do not initialize identification/artwork/lyrics plugins.
@@ -817,8 +819,6 @@ def main(request):
         return bridge.refresh_item(track)
     if mode == "language":
         return bridge.localize_existing(track, path)
-    if mode == "album_refresh":
-        return bridge.refresh_album_item(track, path)
     if mode == "inspect":
         item = bridge.find_existing(track)
         if item and item.get("pipeline_operation") == request.get("operation"):

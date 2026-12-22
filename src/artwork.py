@@ -231,23 +231,26 @@ class Artwork:
             count = con.execute("SELECT COUNT(*) FROM artwork_candidates WHERE track_id=? AND user_id=?", (owner, track["user_id"])).fetchone()[0]
             if count >= MAX_CANDIDATES and not exists:
                 raise ValueError("This track has reached its artwork candidate limit")
-            self.root.mkdir(parents=True, exist_ok=True)
-            destination = self.path(digest)
-            if not destination.is_file() or hashlib.sha256(destination.read_bytes()).hexdigest() != digest:
-                fd, temporary = tempfile.mkstemp(prefix=".image-", dir=self.root)
-                try:
-                    with os.fdopen(fd, "wb") as stream:
-                        stream.write(content); stream.flush(); os.fsync(stream.fileno())
-                    os.replace(temporary, destination)
-                finally:
-                    Path(temporary).unlink(missing_ok=True)
+            self.save_cache_file(digest, content)
             con.execute("INSERT OR IGNORE INTO artwork_candidates VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (identity, track["user_id"], owner, origin["id"] if origin else None, digest, source_type, url,
                  label[:200], image.width, image.height, json.dumps(crop) if crop else None,
                  rank(image, source_type, crop), recording, release, utcnow()))
         return self.store.one("SELECT * FROM artwork_candidates WHERE id=?", (identity,))
 
-    def release_candidate(self, track, fetch, *, force=False):
+    def save_cache_file(self, digest, content):
+        self.root.mkdir(parents=True, exist_ok=True)
+        destination = self.path(digest)
+        if not destination.is_file() or hashlib.sha256(destination.read_bytes()).hexdigest() != digest:
+            fd, temporary = tempfile.mkstemp(prefix=".image-", dir=self.root)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content); stream.flush(); os.fsync(stream.fileno())
+                os.replace(temporary, destination)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+
+    def release_candidate(self, track, fetch, *, force=False, preview=False):
         """Share exact-release downloads between the serial bridge and bulk readers.
 
         Lock only a cache miss, not file publication. Independent releases can
@@ -268,6 +271,8 @@ class Artwork:
                     if path.stat().st_size <= MAX_BYTES:
                         raw = path.read_bytes()
                         if hashlib.sha256(raw).hexdigest() == saved["digest"]:
+                            if preview:
+                                return True, raw
                             return True, self.cache(track, raw, RELEASE_COVER,
                                 "Verified release cover", url=url, release=track["release_id"], normalized=True)
                 elif not force and float(saved.get("retry_at", 0)) > time.time():
@@ -300,6 +305,14 @@ class Artwork:
             if not data:
                 atomic_json(index, {"retry_at": time.time() + RELEASE_MISS_TTL})
                 return None
+            if preview:
+                output = io.BytesIO()
+                decode(data).save(output, "JPEG", quality=92, optimize=True)
+                content = output.getvalue()
+                digest = hashlib.sha256(content).hexdigest()
+                self.save_cache_file(digest, content)
+                atomic_json(index, {"digest": digest})
+                return content
             candidate = self.cache(track, data, RELEASE_COVER, "Verified release cover",
                                    url=url, release=track["release_id"])
             atomic_json(index, {"digest": candidate["digest"]})

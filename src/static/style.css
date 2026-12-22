@@ -905,3 +905,28 @@ figcaption { font-size: 12px; color: var(--muted); padding-top: 12px; }
 .editor-actions { gap:8px; }
 .editor-actions button { padding:8px 10px; }
 @media(max-width:750px) { .editor-layout { grid-template-columns:minmax(0,1fr); } .editor-library select { min-height:112px; max-height:150px; } .editor-selection { grid-template-columns:repeat(2,minmax(0,1fr)); } .editor-lengths { grid-column:1/-1; grid-template-columns:auto 1fr auto 1fr; align-items:center; gap:7px; } }
+
+/* Album progress stays visible even when the current family leaves the queue. */
+#albumJobCount {color:var(--accent);font-size:11px;font-variant-numeric:tabular-nums;}
+.album-cluster-choice-body {flex:1;}
+.album-job-bar {display:block;width:100%;height:2px;accent-color:var(--accent);border:0;
+  background:var(--border);border-radius:1px;overflow:hidden;}
+.album-job-bar::-webkit-progress-bar {background:var(--border);}
+.album-job-bar::-webkit-progress-value {background:var(--accent);}
+.album-jobs {display:flex;gap:8px;overflow:auto;align-items:start;}
+.album-job {display:grid;min-width:170px;max-width:330px;gap:4px;padding:8px;
+  font-size:12px;border:1px solid var(--border);border-radius:8px;}
+.album-job strong {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.album-job small {overflow-wrap:anywhere;}
+.album-track-comparison.is-applying {opacity:.68;background-image:
+  repeating-linear-gradient(120deg,transparent 0 7px,rgba(135,148,170,.15) 7px 12px);}
+.album-edition-cover {position:relative;display:grid;place-items:center;flex:none;width:48px;height:48px;
+  border-radius:5px;background:var(--panel);border:1px solid var(--border);color:var(--muted);
+  font-size:19px;overflow:hidden;}
+.album-edition-cover img {position:absolute;width:100%;height:100%;object-fit:contain;inset:0;}
+.album-edition-heading {display:flex;gap:10px;align-items:center;width:100%;}
+#albumSelectedTitle .album-edition-cover {width:86px;height:86px;float:left;margin:0 10px 6px 0;}
+.album-edition-footer {max-height:53%;font-size:12px;}
+.album-cover-policy {display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;}
+.album-cover-policy select {min-width:0;max-width:100%;flex:1;font-size:12px;}
+.album-edition-footer button {font-size:12px;white-space:normal;}

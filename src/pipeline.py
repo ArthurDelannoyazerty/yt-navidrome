@@ -1251,7 +1251,8 @@ class Pipeline:
             # Existing queued repairs also benefit after an upgrade. Only
             # libraries with an explicit repair already pending are cleaned.
             for row in self.store.rows("SELECT DISTINCT j.user_id FROM jobs j WHERE "
-                    "j.state='PENDING' AND j.kind='track' AND j.cancel_requested=0 AND " + REPAIR):
+                    "j.state='PENDING' AND j.kind='track' AND j.cancel_requested=0 "
+                    "AND json_extract(j.payload,'$.album_art') IS NULL AND " + REPAIR):
                 _, warnings = await finish_file_mutation(quarantine_shared, self.store, row["user_id"])
                 for warning in warnings:
                     self.store.event("WARNING", warning, user=row["user_id"])
@@ -1277,10 +1278,17 @@ class Pipeline:
             if not job:
                 sleep_for = (min(5.0, max(0.5, pause_until - time.time() - 4.0))
                              if skip_tracks and not preparation.tasks else 0.2 if preparation.tasks else 2.0)
-                await asyncio.sleep(sleep_for)
+                if getattr(self, "album_events", None):
+                    await self.album_events.idle(sleep_for)
+                else:
+                    await asyncio.sleep(sleep_for)
                 continue
             payload = json.loads(job["payload"])
             kind = payload.get("action") or payload.get("mode") or job["kind"]
+            events = getattr(self, "album_events", None)
+            album_job = job["kind"] == "album" or payload.get("album_art")
+            if events and album_job:
+                events.signal(job["user_id"])
             task = asyncio.create_task(self._run_job(job))
             self.job_tasks[job["id"]] = task
             try:
@@ -1326,13 +1334,16 @@ class Pipeline:
             finally:
                 self.job_tasks.pop(job["id"], None)
                 preparation.discard(job["id"])
+                if events and album_job:
+                    events.finished(job)
                 if job["kind"] == "sync":
                     interval = float(os.getenv("SYNC_INTERVAL_HOURS", "6"))
                     next_sync = time.time() + interval * 3600 if interval > 0 else 0
                     self.store.update("sources", job["target"], next_sync=next_sync)
             # HTTP requests already share provider clocks. Local repair
             # publication needs no extra 1.1-second network pacing delay.
-            await asyncio.sleep(0 if payload.get("mode") == "artwork" and payload.get("repair_shared") else 1.1)
+            local = job["kind"] == "album" or (payload.get("mode") == "artwork" and payload.get("repair_shared"))
+            await asyncio.sleep(0 if local else 1.1)
 
     async def update_downloader(self):
         try:

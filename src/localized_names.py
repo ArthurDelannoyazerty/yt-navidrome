@@ -52,6 +52,24 @@ def preferred_english_name(data, *, field="title"):
     return min(suitable)[2] if suitable else canonical
 
 
+def album_title(data, group=None):
+    """Keep identified French titles. Only use explicit English aliases."""
+    native = str(data.get("title") or data.get("name") or "").strip()
+    if not has_non_latin_letters(native):
+        language = str((data.get("text-representation") or {}).get("language") or "").lower()
+        if language in {"fr", "fre", "fra"} or any(
+                isinstance(a, dict) and str(a.get("locale")).lower().startswith("fr") and a.get("name") == native
+                for a in data.get("aliases") or []):
+            return native
+        return preferred_english_name(data) or native
+    for source in (data, group or {}):
+        if str(source.get("title") or "").strip() == native:
+            alias = preferred_english_name(source)
+            if _english_track_title(alias, native):
+                return alias
+    return native
+
+
 def english_release_language(value):
     """MusicBrainz release text-language codes (not release countries/scripts)."""
     code = str(value or "").strip().casefold().replace("_", "-")

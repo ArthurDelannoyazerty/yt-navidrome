@@ -202,7 +202,9 @@ class AlbumWorkspace:
                 "note": "Only exact MusicBrainz recording IDs count as matches. "
                         "An incomplete tracklist is unknown, not a negative match."}
 
-    def preview(self, user_id, decisions):
+    def preview(self, user_id, decisions, *, artwork_policy="keep", anchor=None, localize=False):
+        if artwork_policy not in {"auto", "missing", "keep"}:
+            raise ValueError("Invalid album artwork policy")
         self.store.require_user(user_id)
         self.manager.require_migration_complete()
         if not decisions or len(decisions) > MAX_PLAN_TRACKS:
@@ -212,6 +214,8 @@ class AlbumWorkspace:
         overrides = defaultdict(dict)
         targets = []
         not_found = []
+        unassigned_only = set()
+        assigned_only = set()
         for decision in decisions:
             if not isinstance(decision, dict):
                 raise ValueError("Invalid album decision")
@@ -227,6 +231,10 @@ class AlbumWorkspace:
                 except (TypeError, ValueError, AttributeError):
                     raise ValueError("Invalid destination release") from None
                 grouped[rid].append(tid)
+                if decision.get("unassigned_only"):
+                    unassigned_only.add(tid)
+                if decision.get("assigned_only"):
+                    assigned_only.add(tid)
                 if decision.get("target_recording_id") is not None:
                     try:
                         target = str(uuid.UUID(str(decision["target_recording_id"])))
@@ -252,10 +260,19 @@ class AlbumWorkspace:
             # Reuse the existing album manager's compatibility and migration
             # checks instead of inventing a weaker file-safety path.
             preview = self.manager.preview(user_id, rid, track_ids=track_ids,
-                                           persist=False, recording_overrides=overrides[rid])
+                                           persist=False, recording_overrides=overrides[rid],
+                                           localize=localize, refresh_art=artwork_policy != "keep",
+                                           reapply_ids=assigned_only)
             for item in preview["items"]:
+                if item["track_id"] in unassigned_only and item["old_release_id"]:
+                    item["status"] = "ALREADY_ASSIGNED"
+                if item["track_id"] in assigned_only and (item["old_release_id"] != rid
+                        or item.get("target_recording_id") != item["recording_id"]):
+                    item["status"] = "ASSIGNMENT_CHANGED"
+                if item.get("release_tags"):
+                    item["release_tags"]["artwork_policy"] = artwork_policy
                 item = {**item, "action": "release", "target_release_id": rid,
-                        "target_album": preview["album"]}
+                        "anchor": anchor, "target_album": preview["album"]}
                 result.append(item)
         if not_found:
             for track in self.manager._select(user_id, [], not_found):
@@ -300,6 +317,8 @@ class AlbumWorkspace:
             if item["action"]!="release" or item["status"]!="COMPATIBLE":
                 continue
             old, new = item["old_release_id"], item["target_release_id"]
+            if old == new:
+                continue
             if old:
                 effects[old] = effects.get(old,counts.get(old,0))-1
             effects[new] = effects.get(new,counts.get(new,0))+1
@@ -312,17 +331,18 @@ class AlbumWorkspace:
                 (token,user_id,PLAN_MARKER,json.dumps(result),utcnow(),time.time()+1200),
             )
         return {"preview_token": token, "items": result, "impact": impact,
-                "can_apply": sum(row["status"]=="COMPATIBLE" for row in result),
+                "artwork_policy": artwork_policy,
+                "can_apply": sum(row["status"] in ("COMPATIBLE", "ARTWORK_ONLY") for row in result),
                 "can_mark": sum(row["status"]=="MARK_NOT_FOUND" for row in result),
                 "note": "Each explicitly selected local track is assigned to its chosen "
                         "official edition position. A different recording MBID is updated "
-                        "reversibly with the album tags; existing title/artist tags remain. "
+                        "reversibly with the album tags. Only the title changes shown here are applied. "
                         "No Album Found is a reversible review marker, not an audio tag."}
 
     def apply(self, user_id, token):
         self.store.require_user(user_id)
         self.manager.require_migration_complete()
-        with self.store.db() as con:
+        with self.store.db() as con, self.catalogue.db() as cat_db:
             con.execute("BEGIN IMMEDIATE")
             preview = con.execute(
                 "SELECT * FROM album_previews WHERE token=? AND user_id=? AND release_id=?",
@@ -331,7 +351,7 @@ class AlbumWorkspace:
             if not preview or preview["consumed_at"] or preview["expires_at"] < time.time():
                 raise ValueError("Album plan expired or was already applied; review again")
             items = json.loads(preview["items"])
-            changes = [r for r in items if r["action"]=="release" and r["status"]=="COMPATIBLE"]
+            changes = [r for r in items if r["action"]=="release" and r["status"] in ("COMPATIBLE","ARTWORK_ONLY")]
             marks = [r for r in items if r["action"]=="not_found" and r["status"]=="MARK_NOT_FOUND"]
             if not changes and not marks:
                 raise ValueError("Nothing eligible to apply")
@@ -339,7 +359,7 @@ class AlbumWorkspace:
             for item in changes:
                 row = con.execute(
                     """SELECT t.id,t.updated_at,t.release_id,t.mbid,t.current_asset_id,t.operation_state,
-                              t.health,a.sha256,a.path FROM tracks t
+                              t.health,a.sha256,a.path,a.size_bytes,a.mtime_ns FROM tracks t
                        JOIN assets a ON a.id=t.current_asset_id AND a.state='CURRENT'
                        WHERE t.user_id=? AND t.id=?""",(user_id,item["track_id"]),
                 ).fetchone()
@@ -370,18 +390,26 @@ class AlbumWorkspace:
                     (user_id,target,item["track_id"]),
                 ).fetchone():
                     raise ValueError("Chosen official recording is already owned; review again")
-                if not self.catalogue.release_assignment(item["target_release_id"], target):
+                tags = item["release_tags"]
+                if not cat_db.execute("""SELECT 1 FROM release_tracks t
+                    JOIN fetched_releases f ON f.release_id=t.release_id
+                    JOIN entities e ON e.id=t.release_id AND e.kind='release'
+                    WHERE t.release_id=? AND t.recording_id=? AND t.medium=? AND t.position=?
+                      AND t.track_id IS ?""",
+                    (item["target_release_id"], target, tags["medium"], tags["position"], tags["track_id"])
+                ).fetchone():
                     raise ValueError("MusicBrainz edition position changed; review again")
-                with self.catalogue.db() as cat_db:
-                    if not cat_db.execute(
-                        "SELECT 1 FROM fetched_releases WHERE release_id=?",
-                        (item["target_release_id"],),
-                    ).fetchone():
-                        raise ValueError("Full release tracklist is no longer cached; review again")
                 path = Path(row["path"])
-                if not path.is_file() or sha256_file(path)!=item["sha256"]:
+                if not path.is_file():
                     raise ValueError("The audio file changed since preview; review again")
-                required_space += path.stat().st_size
+                # The worker always checks the full SHA before publication. Avoid
+                # reading whole albums under the SQLite write lock for unchanged files.
+                stat = path.stat()
+                if ((stat.st_size, stat.st_mtime_ns) != (row["size_bytes"], row["mtime_ns"])
+                        and sha256_file(path) != item["sha256"]):
+                    raise ValueError("The audio file changed since preview; review again")
+                if item["status"] != "ARTWORK_ONLY":
+                    required_space += stat.st_size
             for item in marks:
                 row=con.execute(
                     """SELECT id,mbid,release_id,updated_at,operation_state,health
@@ -401,12 +429,28 @@ class AlbumWorkspace:
                     (item["track_id"],item["track_id"]),
                 ).fetchone():
                     raise ValueError("A recording has an active operation; review again")
-            if changes:
+            if required_space:
                 available = shutil.disk_usage(self.manager.backup_root.parent).free
                 if available < required_space + max(256*1024*1024,required_space//10):
                     raise ValueError("Insufficient disk space for reversible album backups")
             group_id = uuid.uuid4().hex
+            queued = 0
+
+            def step(item, job_id, change_id=None):
+                con.execute("INSERT INTO album_steps VALUES (?,?,?,?,?,?,?)",
+                            (user_id, group_id, item["track_id"], change_id, job_id,
+                             item["target_album"] if item.get("anchor") else "Album selection",
+                             item.get("anchor")))
+
             for item in changes:
+                if item["status"] == "ARTWORK_ONLY":
+                    from album_covers import queue_cover
+                    job_id = queue_cover(self.store, con, user_id, item["track_id"],
+                                         item["target_release_id"], item["release_tags"]["artwork_policy"])
+                    if job_id:
+                        step(item, job_id)
+                        queued += 1
+                    continue
                 change_id = uuid.uuid4().hex
                 con.execute(
                     """INSERT INTO album_changes
@@ -422,6 +466,8 @@ class AlbumWorkspace:
                 )
                 if not self.store.enqueue("album",change_id,user_id,{"mode":"apply"},con=con):
                     raise ValueError("Could not queue an album change safely")
+                step(item, con.execute("SELECT last_insert_rowid()").fetchone()[0], change_id)
+                queued += 1
                 con.execute("DELETE FROM album_review_decisions WHERE user_id=? AND track_id=?",
                             (user_id,item["track_id"]))
             for item in marks:
@@ -434,8 +480,8 @@ class AlbumWorkspace:
                 )
             con.execute("UPDATE album_previews SET consumed_at=? WHERE token=?",
                         (utcnow(),token))
-        return {"group_id":group_id,"queued":len(changes),"marked_not_found":len(marks),
-                "skipped":len(items)-len(changes)-len(marks)}
+        return {"group_id":group_id,"queued":queued,"marked_not_found":len(marks),
+                "skipped":len(items)-queued-len(marks)}
 
     def clear_not_found(self, user_id, track_id):
         self.store.require_user(user_id)

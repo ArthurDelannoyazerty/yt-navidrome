@@ -171,6 +171,7 @@ def create_app(store=None, start_workers=True):
                     if not shutil.which(binary):
                         store.event("ERROR", f"Required binary not found: {binary}", target="startup")
                 tasks = [asyncio.create_task(pipeline.work(), name="worker"),
+                         asyncio.create_task(asyncio.to_thread(app.state.album_clusters.warm), name="albums-index"),
                          asyncio.create_task(pipeline.schedule(), name="scheduler"),
                          asyncio.create_task(cache_worker(catalogue, pipeline.stopping), name="catalogue-worker"),
                          asyncio.create_task(prefetch.work(pipeline.stopping), name="approval-prefetch-worker"),
