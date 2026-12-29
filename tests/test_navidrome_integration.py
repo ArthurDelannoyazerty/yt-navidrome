@@ -143,8 +143,10 @@ def no_network(*args, **kwargs):
     raise AssertionError("The Navidrome integration fixture attempted provider traffic")
 
 class FixtureBridge(beets_bridge.Bridge):
-    def __init__(self, user):
-        super().__init__(user)
+    def __init__(self, user, *, local_only=False):
+        super().__init__(user, local_only=local_only)
+        if local_only:
+            return  # Local refreshes do not load provider plugins.
         self.plugins["lyrics"].add_item_lyrics = lambda *a, **k: None
         self.plugins["fetchart"].art_for_album = lambda *a, **k: None
 
