@@ -263,6 +263,44 @@ def test_server_lifecycle_handles_start_stop_and_can_restart_same_app(db):
         assert app.state.pipeline.lifecycle == 'STOPPED'
 
 
+@pytest.mark.parametrize("fail_warmup", [False, True])
+def test_health_distinguishes_album_warmup_from_required_workers(db, monkeypatch, fail_warmup):
+    import httpx
+
+    app = create_app(db)
+
+    async def idle(*args):
+        await asyncio.Event().wait()
+
+    def warm():
+        if fail_warmup:
+            raise RuntimeError("Simulated warm-up failure")
+
+    monkeypatch.setattr(app.state.album_clusters, "warm", warm)
+    monkeypatch.setattr(app.state.pipeline, "schedule", idle)
+    monkeypatch.setattr("main.cache_worker", idle)
+    for service in (app.state.pipeline, app.state.approval_prefetch,
+                    app.state.audio_analysis, app.state.language_review):
+        monkeypatch.setattr(service, "work", idle)
+
+    async def check():
+        async with app.router.lifespan_context(app):
+            await asyncio.wait_for(app.state.album_warmup, timeout=5)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://test") as client:
+                assert (await client.get("/healthz")).status_code == 200
+                if fail_warmup:
+                    assert db.one("SELECT 1 FROM events WHERE message LIKE '%Simulated warm-up failure%'")
+                worker = next(t for t in app.state.worker_tasks if t.get_name() == "scheduler")
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                response = await client.get("/healthz")
+                assert response.status_code == 503
+                assert "scheduler" in response.json()["error"]
+
+    asyncio.run(check())
+
+
 def test_cache_and_schedule_deadlines_have_explicit_states():
     from state_machines import cache_state, schedule_state
     assert cache_state(None, False, 100) == 'EMPTY'

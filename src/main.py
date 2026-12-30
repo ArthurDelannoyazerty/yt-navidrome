@@ -107,10 +107,17 @@ def create_app(store=None, start_workers=True):
     catalogue, albums = None, None
     prefetch = None
 
+    async def warm_album_index(app):
+        try:
+            await asyncio.to_thread(app.state.album_clusters.warm)
+        except Exception:
+            logging.warning("Album index warm-up failed. Album views will load on demand.", exc_info=True)
+
     @asynccontextmanager
     async def lifespan(app):
         pipeline.lifecycle = SERVICE.send(pipeline.lifecycle, "start")
         tasks = []
+        app.state.album_warmup = None
         handler = None
         lock = None
         try:
@@ -170,8 +177,9 @@ def create_app(store=None, start_workers=True):
                 for binary in ("ffmpeg", "fpcalc", "deno"):
                     if not shutil.which(binary):
                         store.event("ERROR", f"Required binary not found: {binary}", target="startup")
+                # Only long-lived workers belong in the health check.
+                app.state.album_warmup = asyncio.create_task(warm_album_index(app), name="albums-index")
                 tasks = [asyncio.create_task(pipeline.work(), name="worker"),
-                         asyncio.create_task(asyncio.to_thread(app.state.album_clusters.warm), name="albums-index"),
                          asyncio.create_task(pipeline.schedule(), name="scheduler"),
                          asyncio.create_task(cache_worker(catalogue, pipeline.stopping), name="catalogue-worker"),
                          asyncio.create_task(prefetch.work(pipeline.stopping), name="approval-prefetch-worker"),
@@ -201,6 +209,9 @@ def create_app(store=None, start_workers=True):
             for task in tasks + list(pipeline.children):
                 task.cancel()
             await asyncio.gather(*tasks, *list(pipeline.children), return_exceptions=True)
+            # Cancelling to_thread would leave its database work running past lock release.
+            if app.state.album_warmup is not None:
+                await app.state.album_warmup
             await language_review.close()
             if handler:
                 logging.getLogger().removeHandler(handler)
@@ -309,9 +320,11 @@ def create_app(store=None, start_workers=True):
     @app.get("/healthz")
     def health():
         store.one("SELECT 1")
-        if pipeline.lifecycle == "FAILED" or any(task.done() for task in getattr(app.state, "worker_tasks", [])):
+        stopped = [task.get_name() for task in getattr(app.state, "worker_tasks", []) if task.done()]
+        if pipeline.lifecycle == "FAILED" or stopped:
             raise HTTPException(
-                503, "A background worker stopped; inspect the event log and restart"
+                503, "Background worker stopped (" + ", ".join(stopped or ["unknown"]) +
+                "). Inspect the event log and restart."
             )
         return {"ok": True}
 
